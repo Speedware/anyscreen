@@ -119,6 +119,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun capturePreview() {
+        if (socketManager?.isAuthenticated != true || settingsDialog?.isShowing == true) return
         val item = lastItem ?: return
         when (item.type) {
             "image" -> {
@@ -134,7 +135,21 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 }
             }
             "video" -> {
-                val textureView = binding.videoView.videoSurfaceView as? TextureView ?: return
+                val surface = binding.videoView.videoSurfaceView
+                if (surface is android.view.SurfaceView && android.os.Build.VERSION.SDK_INT >= 24) {
+                    if (!surface.holder.surface.isValid) return
+                    val bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
+                    try {
+                        android.view.PixelCopy.request(surface, bitmap, { result ->
+                            if (result == android.view.PixelCopy.SUCCESS && !isDestroyed) sendBitmapPreview(bitmap)
+                            bitmap.recycle()
+                        }, mainHandler)
+                    } catch (e: IllegalArgumentException) {
+                        bitmap.recycle()
+                    }
+                    return
+                }
+                val textureView = surface as? TextureView ?: return
                 if (!textureView.isAvailable) return
                 try {
                     val bitmap = textureView.getBitmap(320, 180) ?: return
@@ -162,6 +177,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         return !stalled
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -191,7 +207,16 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
         binding.webView.settings.javaScriptEnabled = true
 
-        exoPlayer = ExoPlayer.Builder(this).build().also { player ->
+        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2000, 5000, 250, 500)
+            .setTargetBufferBytes(8 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        exoPlayer = ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .build().also { player ->
             binding.videoView.player = player
             player.addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(state: Int) {
@@ -516,7 +541,12 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private fun prepareImage(item: PlaylistItem) {
         val source = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
         binding.imageView.load(source, imageLoader) {
-            size(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            val container = binding.contentContainer.layoutParams
+            size(container.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels,
+                container.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+            precision(coil.size.Precision.EXACT)
+            scale(if (binding.imageView.scaleType == ImageView.ScaleType.CENTER_CROP) coil.size.Scale.FILL else coil.size.Scale.FIT)
+            allowRgb565(false)
             listener(
                 onSuccess = { _, _ ->
                     reveal(binding.imageView)
@@ -587,7 +617,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     companion object {
         private const val HEARTBEAT_INTERVAL_MS = 5000L
-        private const val PREVIEW_INTERVAL_MS = 5000L
+        private const val PREVIEW_INTERVAL_MS = 15000L
         private const val VIDEO_STALL_GRACE_MS = 15000L
         private const val FALLBACK_VIDEO_WATCHDOG_MS = 10 * 60 * 1000L
         private const val SCHEDULE_EVAL_INTERVAL_MS = 15000L
