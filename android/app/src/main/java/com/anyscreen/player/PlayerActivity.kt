@@ -60,6 +60,29 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private var currentVisibleView: View? = null
     private var schedulePlan: SchedulePlan? = null
     private var activeScheduleId: String? = null
+    private var remoteDigits = ""
+    private var lastDigitAt = 0L
+    private var settingsDialog: androidx.appcompat.app.AlertDialog? = null
+    private lateinit var statusDot: View
+    private var statusTick = 0
+    private val openSettingsRunnable = Runnable { showServerSettings() }
+    private val statusRunnable = object : Runnable {
+        override fun run() {
+            val online = socketManager?.isAuthenticated == true
+            val downloading = contentCache.isDownloading
+            val colors = mutableListOf(if (online) 0xFF35C072.toInt() else 0xFFE5484D.toInt())
+            if (downloading) colors.add(0xFFE5B83D.toInt())
+            statusDot.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(colors[statusTick++ % colors.size])
+            }
+            mainHandler.postDelayed(this, 1500)
+        }
+    }
+
+    private fun assignedItems(): List<PlaylistItem> = schedulePlan?.let { plan ->
+        (plan.default?.items.orEmpty() + plan.schedules.flatMap { it.playable?.items.orEmpty() }).distinctBy { it.url }
+    }.orEmpty()
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
             sendHeartbeat()
@@ -75,13 +98,14 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private val scheduleEvalRunnable = object : Runnable {
         override fun run() {
             reevaluateScheduleIfChanged()
+            contentCache.prefetch(assignedItems())
             mainHandler.postDelayed(this, SCHEDULE_EVAL_INTERVAL_MS)
         }
     }
 
     private fun sendHeartbeat() {
         val telemetry = telemetryReporter.collect()
-        val cacheSummary = contentCache.cacheSummary(playlist?.items ?: emptyList())
+        val cacheSummary = contentCache.cacheSummary(assignedItems())
         cacheSummary.keys().forEach { key -> telemetry.put(key, cacheSummary.get(key)) }
         socketManager?.sendHeartbeat(lastItem?.name, lastItem?.type, computePlaying(), telemetry)
     }
@@ -93,6 +117,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         socketManager?.sendPreview("data:image/jpeg;base64,$base64")
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun capturePreview() {
         val item = lastItem ?: return
         when (item.type) {
@@ -155,6 +180,12 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         }
 
         contentCache = ContentCache(this)
+        statusDot = View(this).apply { alpha = 0.65f }
+        val dotSize = (8 * resources.displayMetrics.density).toInt()
+        addContentView(statusDot, FrameLayout.LayoutParams(dotSize, dotSize, android.view.Gravity.BOTTOM or android.view.Gravity.END).apply {
+            setMargins(0, 0, dotSize * 2, dotSize * 2)
+        })
+        mainHandler.post(statusRunnable)
         telemetryReporter = TelemetryReporter(this)
         remoteCommandHandler = RemoteCommandHandler(this)
 
@@ -210,13 +241,67 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             )
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        prefs.serverUrl = null
-        prefs.clearCredentials()
-        startActivity(Intent(this, PairingActivity::class.java))
-        finish()
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (settingsDialog?.isShowing == true) return super.dispatchKeyEvent(event)
+        val ok = event.keyCode in setOf(android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_NUMPAD_ENTER)
+        if (ok) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                mainHandler.postDelayed(openSettingsRunnable, 1200)
+            } else if (event.action == android.view.KeyEvent.ACTION_UP) {
+                mainHandler.removeCallbacks(openSettingsRunnable)
+            }
+            return true
+        }
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0 && event.number in '0'..'9') {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastDigitAt > 4000) remoteDigits = ""
+            lastDigitAt = now
+            remoteDigits = (remoteDigits + event.number).takeLast(4)
+            if (remoteDigits == "7839") {
+                remoteDigits = ""
+                showServerSettings()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
+
+    private fun showServerSettings() {
+        if (settingsDialog?.isShowing == true) return
+        val input = android.widget.EditText(this).apply {
+            setText(prefs.serverUrl.orEmpty().removePrefix("https://").removePrefix("http://"))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+        }
+        val useHttps = android.widget.CheckBox(this).apply {
+            text = "Secure connection (HTTPS)"
+            isChecked = prefs.serverUrl?.startsWith("https://") != false
+        }
+        val fields = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            val padding = (24 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, 0)
+            addView(input)
+            addView(useHttps)
+        }
+        settingsDialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Server address")
+            .setView(fields)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Change server") { _, _ ->
+                val intent = Intent(this, PairingActivity::class.java)
+                    .putExtra("edit_server", true)
+                    .putExtra("server_address", input.text.toString().trim().let {
+                        if (it.startsWith("http://", true) || it.startsWith("https://", true)) it
+                        else "${if (useHttps.isChecked) "https" else "http"}://$it"
+                    })
+                startActivity(intent)
+                finish()
+            }.show()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() { showServerSettings() }
 
     override fun onPairingCode(code: String) { }
 
@@ -251,7 +336,19 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             "clear_cache" -> {
                 contentCache.clearAll()
                 socketManager?.sendCommandAck(type, JSONObject().put("ok", true))
-                mainHandler.post { fetchSchedulePlan() }
+                sendHeartbeat()
+            }
+            "delete_download" -> {
+                val url = payload.optString("url")
+                val allowed = assignedItems().any { it.url == url }
+                if (allowed) contentCache.deleteDownloaded(url)
+                socketManager?.sendCommandAck(type, JSONObject().put("ok", allowed))
+                sendHeartbeat()
+            }
+            "resume_downloads" -> {
+                contentCache.resumeDownloads()
+                contentCache.prefetch(assignedItems())
+                socketManager?.sendCommandAck(type, JSONObject().put("ok", true))
             }
             else -> {
                 val result = remoteCommandHandler.handle(type, payload)
@@ -275,10 +372,16 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             }
 
             override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: return
-                val parsed = try { SchedulePlan.fromResponse(body, serverUrl) } catch (e: Exception) { null } ?: return
-                prefs.schedulePlanJson = body
-                mainHandler.post { applySchedulePlan(parsed) }
+                response.use {
+                    if (!it.isSuccessful) return
+                    val body = it.body?.string() ?: return
+                    val parsed = try { SchedulePlan.fromResponse(body, serverUrl) } catch (e: Exception) { null } ?: return
+                    mainHandler.post {
+                        if (isDestroyed) return@post
+                        prefs.schedulePlanJson = body
+                        if (schedulePlan != parsed) applySchedulePlan(parsed)
+                    }
+                }
             }
         })
     }
@@ -287,8 +390,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         schedulePlan = plan
         applyRotation(plan.rotation)
         applyAutoscale(plan.autoscale)
-        plan.default?.let { contentCache.prefetch(it.items) }
-        plan.schedules.forEach { it.playable?.let { p -> contentCache.prefetch(p.items) } }
+        contentCache.setDesiredItems(assignedItems())
+        contentCache.prefetch(assignedItems())
 
         val (scheduleId, resolved) = plan.resolveNow()
         activeScheduleId = scheduleId
@@ -330,6 +433,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         container.rotation = degrees.toFloat()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun applyAutoscale(autoscale: Boolean) {
         binding.imageView.scaleType = if (autoscale) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
         binding.videoView.resizeMode = if (autoscale) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -344,7 +448,19 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             sendHeartbeat()
             return
         }
-        val item = items[currentIndex % items.size]
+        clearVideoWatchdog()
+        val playableIndex = items.indices.firstOrNull { offset ->
+            val candidate = items[(currentIndex + offset) % items.size]
+            candidate.type in setOf("image", "video") && contentCache.cachedFileOrNull(candidate.url) != null ||
+                candidate.type == "website" && socketManager?.isAuthenticated == true
+        }
+        if (playableIndex == null) {
+            if (currentVisibleView == null) reveal(binding.idleText)
+            scheduleAdvance(3000)
+            return
+        }
+        currentIndex = (currentIndex + playableIndex) % items.size
+        val item = items[currentIndex]
         lastItem = item
         lastVideoPositionMs = null
         when (item.type) {
@@ -374,7 +490,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private fun prepareVideo(item: PlaylistItem) {
-        val uri = contentCache.cachedFileOrNull(item.url)?.let { Uri.fromFile(it) } ?: Uri.parse(item.url)
+        val file = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
+        val uri = Uri.fromFile(file)
         scheduleVideoWatchdog(FALLBACK_VIDEO_WATCHDOG_MS)
         exoPlayer?.apply {
             setMediaItem(MediaItem.fromUri(uri))
@@ -397,8 +514,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private fun prepareImage(item: PlaylistItem) {
-        val source: Any = contentCache.cachedFileOrNull(item.url) ?: item.url
+        val source = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
         binding.imageView.load(source, imageLoader) {
+            size(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
             listener(
                 onSuccess = { _, _ ->
                     reveal(binding.imageView)
@@ -458,6 +576,11 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         mainHandler.removeCallbacks(heartbeatRunnable)
         mainHandler.removeCallbacks(previewRunnable)
         mainHandler.removeCallbacks(scheduleEvalRunnable)
+        mainHandler.removeCallbacks(statusRunnable)
+        mainHandler.removeCallbacks(openSettingsRunnable)
+        settingsDialog?.dismiss()
+        if (::contentCache.isInitialized) contentCache.close()
+        httpClient.dispatcher.cancelAll()
         socketManager?.disconnect()
         exoPlayer?.release()
     }

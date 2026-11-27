@@ -19,7 +19,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Anyscreen"
-        android:textColor="@color/text"
+        android:textColor="@android:color/white"
         android:textSize="42sp"
         android:textStyle="bold" />
 
@@ -44,12 +44,21 @@
             android:layout_width="480dp"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:hint="https://anyscreen.speedware.tech"
+            android:hint="Server IP or domain (optional :port)"
             android:imeOptions="actionDone"
             android:inputType="textUri"
             android:singleLine="true"
             android:textColor="@color/text"
             android:textColorHint="@color/text_dim" />
+
+        <CheckBox
+            android:id="@+id/serverUseHttps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:checked="true"
+            android:text="Secure connection (HTTPS)"
+            android:textColor="@color/text" />
 
         <Button
             android:id="@+id/serverUrlSubmit"

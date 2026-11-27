@@ -32,6 +32,11 @@ class RemoteCommandHandler(private val context: Context) {
     }
 
     private fun handleReboot(result: JSONObject) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) {
+            result.put("ok", false)
+            result.put("error", "Reboot requires Android 7.0 or later")
+            return
+        }
         if (!dpm.isDeviceOwnerApp(context.packageName)) {
             result.put("ok", false)
             result.put("error", "Not provisioned as Device Owner — cannot reboot. See android/README.md.")

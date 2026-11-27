@@ -30,6 +30,12 @@ class PairingActivity : AppCompatActivity(), SocketManager.Listener {
         }
         binding.serverUrlSubmit.setOnClickListener { submitServerUrl() }
 
+        if (intent.getBooleanExtra("edit_server", false)) {
+            binding.serverUrlInput.setText(intent.getStringExtra("server_address") ?: prefs.serverUrl.orEmpty())
+            showServerSetup()
+            return
+        }
+
         if (prefs.isPaired && prefs.serverUrl != null) {
             goToPlayer()
             return
@@ -45,15 +51,34 @@ class PairingActivity : AppCompatActivity(), SocketManager.Listener {
     private fun showServerSetup() {
         binding.serverSetupGroup.visibility = android.view.View.VISIBLE
         binding.pairingGroup.visibility = android.view.View.GONE
+        val address = binding.serverUrlInput.text.toString().ifBlank { prefs.serverUrl.orEmpty() }
+        binding.serverUseHttps.isChecked = !address.startsWith("http://", ignoreCase = true)
+        binding.serverUrlInput.setText(address.removePrefix("https://").removePrefix("http://").trimEnd('/').removeSuffix("/player"))
         binding.statusText.text = ""
     }
 
     private fun submitServerUrl() {
         var url = binding.serverUrlInput.text.toString().trim()
         if (url.isEmpty()) return
-        if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
-        url = url.trimEnd('/')
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+            url = "${if (binding.serverUseHttps.isChecked) "https" else "http"}://$url"
+        }
+        val parsed = android.net.Uri.parse(url)
+        if (parsed.host.isNullOrBlank() || parsed.userInfo != null || parsed.query != null || parsed.fragment != null) {
+            binding.statusText.text = "Enter a server IP address or domain"
+            return
+        }
+        url = url.trimEnd('/').removeSuffix("/player")
+        if (prefs.serverUrl != url) {
+            prefs.clearCredentials()
+            prefs.schedulePlanJson = null
+            ContentCache(this).also { it.clearAll(); it.resumeDownloads(); it.close() }
+        }
         prefs.serverUrl = url
+        if (prefs.isPaired) {
+            goToPlayer()
+            return
+        }
         binding.serverSetupGroup.visibility = android.view.View.GONE
         beginPairing()
     }

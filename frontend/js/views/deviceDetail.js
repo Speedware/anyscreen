@@ -17,7 +17,8 @@ export async function renderDeviceDetail(root, deviceId) {
       <h1 class="mt-0">${escapeHtml(device.name)}</h1>
       <div class="flex-row">
         ${isAdmin ? `
-          <button class="warning" id="clear-cache-btn">Clear cache</button>
+          <button class="warning" id="clear-cache-btn">Delete downloads</button>
+          ${device.kind === 'android' ? '<button class="secondary" id="resume-downloads-btn">Resume downloads</button>' : ''}
           <button id="refresh-btn">Refresh</button>
           <button class="success" id="repair-btn">Restore</button>
           <button class="danger" id="delete-btn">Remove</button>
@@ -143,8 +144,24 @@ export async function renderDeviceDetail(root, deviceId) {
   });
 
   document.getElementById('clear-cache-btn')?.addEventListener('click', async () => {
-    if (!confirm('Clear this display\'s cached video/image files? It will re-download them as needed and lose offline playback until then.')) return;
+    if (!confirm(device.kind === 'android'
+      ? 'Delete all downloaded files? Offline playback will be unavailable until you resume downloads.'
+      : 'Clear cached files? They will be downloaded again as needed.')) return;
     await api.post(`/devices/${deviceId}/command`, { type: 'clear_cache' });
+  });
+
+  document.getElementById('resume-downloads-btn')?.addEventListener('click', async () => {
+    try {
+      await api.post(`/devices/${deviceId}/command`, { type: 'resume_downloads' });
+    } catch (err) { alert(err.message); }
+  });
+
+  document.getElementById('cached-list')?.addEventListener('click', async (e) => {
+    const button = e.target.closest('[data-download-url]');
+    if (!button || !confirm('Delete this file from the TV? It will not be downloaded again until downloads are resumed or its assignment changes.')) return;
+    try {
+      await api.post(`/devices/${deviceId}/command`, { type: 'delete_download', payload: { url: button.dataset.downloadUrl } });
+    } catch (err) { alert(err.message); }
   });
 
   root.querySelectorAll('[data-cmd]').forEach((btn) => {
@@ -248,6 +265,7 @@ function cachedListHtml(device) {
             <span class="item-type">${escapeHtml(i.type)}</span>
             <span class="item-name">${escapeHtml(i.name)}</span>
             <span class="text-dim">${typeof i.sizeBytes === 'number' ? formatSize(i.sizeBytes) : ''}</span>
+            ${api.getUser()?.role === 'admin' && device.kind === 'android' && i.url ? `<button class="danger" data-download-url="${escapeHtml(i.url)}">Delete</button>` : ''}
           </li>
         `).join('')}
       </ul>

@@ -21,6 +21,8 @@ class SocketManager(private val serverUrl: String) {
     }
 
     private var socket: Socket? = null
+    @Volatile var isAuthenticated = false
+        private set
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pairCheckRunnable: Runnable? = null
     var listener: Listener? = null
@@ -83,7 +85,9 @@ class SocketManager(private val serverUrl: String) {
                 listener?.onPaired(data.optString("deviceId"), data.optString("token"))
             }
         })
+        socket?.on(Socket.EVENT_DISCONNECT, Emitter.Listener { isAuthenticated = false })
         socket?.on("authenticated", Emitter.Listener {
+            isAuthenticated = true
             runOnMain { listener?.onAuthenticated() }
         })
         socket?.on("auth:error", Emitter.Listener {
@@ -129,6 +133,7 @@ class SocketManager(private val serverUrl: String) {
     }
 
     fun disconnect() {
+        isAuthenticated = false
         stopPairCheck()
         socket?.disconnect()
         socket?.off()

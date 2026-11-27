@@ -130,7 +130,7 @@ router.post('/:id/command', requireAuth, requireAdmin, (req, res) => {
   if (!device) return res.status(404).json({ error: 'Device not found' });
 
   const { type, payload } = req.body || {};
-  const androidOnly = ['reboot', 'screen_off', 'screen_on', 'volume'];
+  const androidOnly = ['reboot', 'screen_off', 'screen_on', 'volume', 'delete_download', 'resume_downloads'];
   const universal = ['refresh', 'clear_cache'];
   if (![...androidOnly, ...universal].includes(type)) {
     return res.status(400).json({ error: `type must be one of ${[...androidOnly, ...universal].join(', ')}` });
@@ -139,6 +139,10 @@ router.post('/:id/command', requireAuth, requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Remote power/volume commands are only available on Android TV players' });
   }
 
+  if (type === 'delete_download' && (typeof payload?.url !== 'string' || payload.url.length > 4096)) {
+    return res.status(400).json({ error: 'A download URL is required' });
+  }
+  if (device.status !== 'online') return res.status(409).json({ error: 'Device must be online to receive commands' });
   const io = req.app.get('io');
   pushToDevice(io, device.id, 'command', { type, payload: payload || {} });
   res.status(202).json({ sent: true });

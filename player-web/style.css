@@ -73,8 +73,8 @@ html, body {
 .pairing-overlay {
   position: fixed;
   inset: 0;
-  background: #0f1420;
-  color: #e7ebf5;
+  background: #14101f;
+  color: #eee7f5;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -87,7 +87,7 @@ html, body {
 .pairing-box { text-align: center; }
 .pairing-box .brand-logo { width: 120px; height: 120px; margin-bottom: 16px; }
 .pairing-box .brand { font-size: 42px; font-weight: 800; margin-bottom: 20px; }
-.pairing-box .brand span { color: #4f7cff; }
+.pairing-box .brand, .pairing-box .brand span { color: #fff; }
 .pairing-box p { font-size: 20px; color: #93a0bd; }
 .pairing-box .pairing-expiry { font-size: 15px; margin-top: 24px; }
 .pairing-box .pairing-expiry #pairing-countdown { font-variant-numeric: tabular-nums; font-weight: 700; color: #e5e8f0; }
@@ -103,8 +103,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(79, 124, 255, 0.12);
-  border: 2px solid #4f7cff;
+  background: rgba(168, 85, 247, 0.12);
+  border: 2px solid #a855f7;
   border-radius: 16px;
   overflow: hidden;
 
@@ -118,7 +118,7 @@ html, body {
   display: inline-block;
   font-size: 56px;
   font-weight: 800;
-  color: #4f7cff;
+  color: #a855f7;
 
   animation: code-digit-enter 0.4s ease-out both;
 }
