@@ -99,6 +99,14 @@ function setup(io) {
 
     socket.on('disconnect', () => {
       if (socket.data.pairingCode) pairingRegistry.removeBySocketId(socket.id);
+      const deviceId = socket.data.deviceId;
+      if (!deviceId) return;
+      setTimeout(async () => {
+        const stillConnected = await nsp.in(deviceRoom(deviceId)).fetchSockets();
+        if (stillConnected.length > 0) return;
+        db.prepare("UPDATE devices SET status = 'offline' WHERE id = ?").run(deviceId);
+        pushDeviceStatus(io, deviceId);
+      }, 1000);
     });
   });
 }

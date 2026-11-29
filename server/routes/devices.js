@@ -4,7 +4,7 @@ const db = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { requireDevice } = require('../middleware/deviceAuth');
 const { serializeDevice, pushDeviceStatus } = require('../ws/dashboardNamespace');
-const { completePairing, pushToDevice } = require('../ws/deviceNamespace');
+const { completePairing, pushToDevice, deviceRoom } = require('../ws/deviceNamespace');
 const { getPlayableForTarget, resolveActiveTarget, getSchedulesForDevice } = require('../services/resolvePlaylist');
 const pairingRegistry = require('../ws/pairingRegistry');
 const previewCache = require('../ws/previewCache');
@@ -125,7 +125,7 @@ router.delete('/:id', requireAuth, requireAdmin, (req, res) => {
   res.status(204).end();
 });
 
-router.post('/:id/command', requireAuth, requireAdmin, (req, res) => {
+router.post('/:id/command', requireAuth, requireAdmin, async (req, res) => {
   const device = db.prepare('SELECT * FROM devices WHERE id = ?').get(req.params.id);
   if (!device) return res.status(404).json({ error: 'Device not found' });
 
@@ -142,8 +142,16 @@ router.post('/:id/command', requireAuth, requireAdmin, (req, res) => {
   if (type === 'delete_download' && (typeof payload?.url !== 'string' || payload.url.length > 4096)) {
     return res.status(400).json({ error: 'A download URL is required' });
   }
-  if (device.status !== 'online') return res.status(409).json({ error: 'Device must be online to receive commands' });
+
   const io = req.app.get('io');
+  const connectedSockets = await io.of('/device').in(deviceRoom(device.id)).fetchSockets();
+  if (connectedSockets.length === 0) {
+    if (device.status === 'online') {
+      db.prepare("UPDATE devices SET status = 'offline' WHERE id = ?").run(device.id);
+      pushDeviceStatus(io, device.id);
+    }
+    return res.status(409).json({ error: 'Device is not currently connected' });
+  }
   pushToDevice(io, device.id, 'command', { type, payload: payload || {} });
   res.status(202).json({ sent: true });
 });

@@ -93,6 +93,11 @@ export async function renderDeviceDetail(root, deviceId) {
     ` : ''}
   `;
 
+  ws.on('command:result', (result) => {
+    if (result.deviceId !== deviceId) return;
+    if (result.ok === false) alert(result.error || `Command "${result.type}" failed on the display`);
+  });
+
   ws.on('device:status', (updated) => {
     if (updated.id !== deviceId) return;
     document.getElementById('status-line').innerHTML = statusLineHtml(updated);
@@ -140,14 +145,18 @@ export async function renderDeviceDetail(root, deviceId) {
   document.getElementById('repair-btn')?.addEventListener('click', () => openRepairModal(root, deviceId));
 
   document.getElementById('refresh-btn')?.addEventListener('click', async (e) => {
-    await api.post(`/devices/${deviceId}/command`, { type: 'refresh' });
+    try {
+      await api.post(`/devices/${deviceId}/command`, { type: 'refresh' });
+    } catch (err) { alert(err.message); }
   });
 
   document.getElementById('clear-cache-btn')?.addEventListener('click', async () => {
     if (!confirm(device.kind === 'android'
       ? 'Delete all downloaded files? Offline playback will be unavailable until you resume downloads.'
       : 'Clear cached files? They will be downloaded again as needed.')) return;
-    await api.post(`/devices/${deviceId}/command`, { type: 'clear_cache' });
+    try {
+      await api.post(`/devices/${deviceId}/command`, { type: 'clear_cache' });
+    } catch (err) { alert(err.message); }
   });
 
   document.getElementById('resume-downloads-btn')?.addEventListener('click', async () => {
@@ -166,17 +175,21 @@ export async function renderDeviceDetail(root, deviceId) {
 
   root.querySelectorAll('[data-cmd]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api.post(`/devices/${deviceId}/command`, { type: btn.dataset.cmd });
+      try {
+        await api.post(`/devices/${deviceId}/command`, { type: btn.dataset.cmd });
+      } catch (err) { alert(err.message); }
     });
   });
 }
 
 function statusLineHtml(device) {
   const stalled = device.status === 'online' && device.isPlaying === false;
+  const minimized = device.status === 'online' && device.telemetry?.isForeground === false;
   return `
     <div class="flex-row">
       <span class="badge ${device.status}">${device.status}</span>
       ${stalled ? '<span class="badge stalled">stalled — content isn\'t advancing</span>' : ''}
+      ${minimized ? '<span class="badge stalled">minimized — another app is in front</span>' : ''}
       <span class="badge kind">${device.kind === 'android' ? 'Android TV' : 'Web player'}</span>
       <span class="text-dim">IP: ${escapeHtml(device.ipAddress) || '—'}</span>
       <span class="text-dim">Last seen: ${formatDateTime(device.lastSeenAt)}</span>

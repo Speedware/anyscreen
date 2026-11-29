@@ -49,7 +49,10 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private var socketManager: SocketManager? = null
-    private var exoPlayer: ExoPlayer? = null
+    private val players = arrayOfNulls<ExoPlayer>(2)
+    private lateinit var videoViews: Array<androidx.media3.ui.PlayerView>
+    private var activeVideoSlot = 0
+    private var pendingVideoSlot: Int? = null
     private var playlist: Playlist? = null
     private var currentIndex = 0
     private var lastItem: PlaylistItem? = null
@@ -103,15 +106,43 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         override fun run() {
             reevaluateScheduleIfChanged()
             contentCache.prefetch(assignedItems())
+            if (currentVisibleView == null || currentVisibleView === binding.idleText) playCurrent()
             mainHandler.postDelayed(this, SCHEDULE_EVAL_INTERVAL_MS)
         }
     }
+    private val scheduleRefetchRunnable = object : Runnable {
+        override fun run() {
+            fetchSchedulePlan()
+            mainHandler.postDelayed(this, SCHEDULE_REFETCH_INTERVAL_MS)
+        }
+    }
+    private val foregroundCheckRunnable = object : Runnable {
+        override fun run() {
+            maybeEnableKioskLock()
+            mainHandler.postDelayed(this, FOREGROUND_CHECK_INTERVAL_MS)
+        }
+    }
+    private var isForeground = true
 
     private fun sendHeartbeat() {
         val telemetry = telemetryReporter.collect()
         val cacheSummary = contentCache.cacheSummary(assignedItems())
         cacheSummary.keys().forEach { key -> telemetry.put(key, cacheSummary.get(key)) }
+        telemetry.put("isForeground", isForeground)
         socketManager?.sendHeartbeat(lastItem?.name, lastItem?.type, computePlaying(), telemetry)
+    }
+
+    private val devicePolicyManager by lazy { getSystemService(DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager }
+    private val adminComponent by lazy { android.content.ComponentName(this, DeviceOwnerReceiver::class.java) }
+
+    private fun maybeEnableKioskLock() {
+        try {
+            if (!devicePolicyManager.isDeviceOwnerApp(packageName)) return
+            devicePolicyManager.setLockTaskPackages(adminComponent, arrayOf(packageName))
+            val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+            if (am.lockTaskModeState == android.app.ActivityManager.LOCK_TASK_MODE_NONE) startLockTask()
+        } catch (e: Exception) {
+        }
     }
 
     private fun sendBitmapPreview(bitmap: Bitmap) {
@@ -139,7 +170,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 }
             }
             "video" -> {
-                val surface = binding.videoView.videoSurfaceView
+                val surface = videoViews[activeVideoSlot].videoSurfaceView
                 if (surface is android.view.SurfaceView && android.os.Build.VERSION.SDK_INT >= 24) {
                     if (!surface.holder.surface.isValid) return
                     val bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
@@ -169,8 +200,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private fun computePlaying(): Boolean {
-        if (binding.videoView.visibility != View.VISIBLE) return true
-        val player = exoPlayer ?: return true
+        if (videoViews[activeVideoSlot].visibility != View.VISIBLE) return true
+        val player = players[activeVideoSlot] ?: return true
         val position = player.currentPosition
         if (lastVideoPositionMs == null) {
             lastVideoPositionMs = position
@@ -211,40 +242,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
         binding.webView.settings.javaScriptEnabled = true
 
-        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
-            .setEnableDecoderFallback(true)
-        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2000, 5000, 250, 500)
-            .setTargetBufferBytes(8 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .build()
-        exoPlayer = ExoPlayer.Builder(this, renderers)
-            .setLoadControl(loadControl)
-            .build().also { player ->
-            binding.videoView.player = player
-            player.addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (state == Player.STATE_ENDED) {
-                        clearVideoWatchdog()
-                        advance()
-                    } else if (state == Player.STATE_READY) {
-                        val duration = player.duration
-                        if (duration != C.TIME_UNSET && duration > 0) {
-                            scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
-                        }
-                    }
-                }
-
-                override fun onRenderedFirstFrame() {
-                    reveal(binding.videoView)
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    clearVideoWatchdog()
-                    scheduleAdvance(3000)
-                }
-            })
-        }
+        videoViews = arrayOf(binding.videoView, binding.videoViewB)
+        players[0] = buildPlayer(0, videoViews[0])
+        players[1] = buildPlayer(1, videoViews[1])
 
         prefs.schedulePlanJson?.let { json ->
             try {
@@ -254,11 +254,62 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         }
         mainHandler.removeCallbacks(scheduleEvalRunnable)
         mainHandler.post(scheduleEvalRunnable)
+        mainHandler.removeCallbacks(scheduleRefetchRunnable)
+        mainHandler.postDelayed(scheduleRefetchRunnable, SCHEDULE_REFETCH_INTERVAL_MS)
+        mainHandler.removeCallbacks(foregroundCheckRunnable)
+        mainHandler.postDelayed(foregroundCheckRunnable, FOREGROUND_CHECK_INTERVAL_MS)
 
         socketManager = SocketManager(serverUrl).also {
             it.listener = this
             it.connectAuthenticated(deviceId, token)
         }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun buildPlayer(index: Int, playerView: androidx.media3.ui.PlayerView): ExoPlayer {
+        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2000, 5000, 250, 500)
+            .setTargetBufferBytes(8 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        return ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .build().also { player ->
+                playerView.player = player
+                player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_ENDED && index == activeVideoSlot) {
+                            clearVideoWatchdog()
+                            advance()
+                        } else if (state == Player.STATE_READY && (index == activeVideoSlot || index == pendingVideoSlot)) {
+                            val duration = player.duration
+                            if (duration != C.TIME_UNSET && duration > 0) {
+                                scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
+                            }
+                        }
+                    }
+
+                    override fun onRenderedFirstFrame() {
+                        if (pendingVideoSlot == index) swapToVideoSlot(index)
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (index != activeVideoSlot && index != pendingVideoSlot) return
+                        if (pendingVideoSlot == index) pendingVideoSlot = null
+                        clearVideoWatchdog()
+                        scheduleAdvance(3000)
+                    }
+                })
+            }
+    }
+
+    private fun swapToVideoSlot(index: Int) {
+        pendingVideoSlot = null
+        if (activeVideoSlot == index) return
+        activeVideoSlot = index
+        reveal(videoViews[index])
     }
 
     private fun applyImmersiveMode() {
@@ -468,7 +519,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun applyAutoscale(autoscale: Boolean) {
         binding.imageView.scaleType = if (autoscale) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
-        binding.videoView.resizeMode = if (autoscale) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        val mode = if (autoscale) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        videoViews.forEach { it.resizeMode = mode }
     }
 
     private fun playCurrent() {
@@ -513,32 +565,37 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val previous = currentVisibleView
         if (previous === newView) return
         newView.visibility = View.VISIBLE
-        listOf(binding.videoView, binding.imageView, binding.webView, binding.idleText).forEach { v ->
+        (videoViews.toList() + listOf(binding.imageView, binding.webView, binding.idleText)).forEach { v ->
             if (v !== newView) v.visibility = View.INVISIBLE
         }
-        if (previous === binding.videoView) exoPlayer?.pause()
+        val previousVideoSlot = videoViews.indexOf(previous)
+        if (previousVideoSlot >= 0) players[previousVideoSlot]?.pause()
         if (previous === binding.webView) binding.webView.loadUrl("about:blank")
         currentVisibleView = newView
     }
 
     private fun prepareVideo(item: PlaylistItem) {
         val file = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
-        if (binding.videoView.visibility == View.GONE) binding.videoView.visibility = View.INVISIBLE
         val uri = Uri.fromFile(file)
         scheduleVideoWatchdog(FALLBACK_VIDEO_WATCHDOG_MS)
-        val player = exoPlayer ?: return
-        if (player.currentMediaItem?.localConfiguration?.uri == uri && player.playbackState != Player.STATE_IDLE) {
-            player.volume = if (item.muted) 0f else 1f
-            player.seekTo(0)
-            player.playWhenReady = true
-            reveal(binding.videoView)
-            val duration = player.duration
+        val activePlayer = players[activeVideoSlot] ?: return
+        val isActiveLoop = currentVisibleView === videoViews[activeVideoSlot] &&
+            activePlayer.currentMediaItem?.localConfiguration?.uri == uri &&
+            activePlayer.playbackState != Player.STATE_IDLE
+        if (isActiveLoop) {
+            activePlayer.volume = if (item.muted) 0f else 1f
+            activePlayer.seekTo(0)
+            activePlayer.playWhenReady = true
+            val duration = activePlayer.duration
             if (duration != C.TIME_UNSET && duration > 0) scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
         } else {
-            player.setMediaItem(MediaItem.fromUri(uri))
-            player.volume = if (item.muted) 0f else 1f
-            player.prepare()
-            player.playWhenReady = true
+            val nextSlot = 1 - activeVideoSlot
+            val nextPlayer = players[nextSlot] ?: return
+            pendingVideoSlot = nextSlot
+            nextPlayer.setMediaItem(MediaItem.fromUri(uri))
+            nextPlayer.volume = if (item.muted) 0f else 1f
+            nextPlayer.prepare()
+            nextPlayer.playWhenReady = true
         }
     }
 
@@ -608,11 +665,14 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         binding.webView.onResume()
+        maybeEnableKioskLock()
     }
 
     override fun onPause() {
         super.onPause()
+        isForeground = false
         binding.webView.onPause()
     }
 
@@ -623,13 +683,15 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         mainHandler.removeCallbacks(heartbeatRunnable)
         mainHandler.removeCallbacks(previewRunnable)
         mainHandler.removeCallbacks(scheduleEvalRunnable)
+        mainHandler.removeCallbacks(scheduleRefetchRunnable)
+        mainHandler.removeCallbacks(foregroundCheckRunnable)
         mainHandler.removeCallbacks(statusRunnable)
         mainHandler.removeCallbacks(openSettingsRunnable)
         settingsDialog?.dismiss()
         if (::contentCache.isInitialized) contentCache.close()
         httpClient.dispatcher.cancelAll()
         socketManager?.disconnect()
-        exoPlayer?.release()
+        players.forEach { it?.release() }
     }
 
     companion object {
@@ -638,5 +700,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         private const val VIDEO_STALL_GRACE_MS = 15000L
         private const val FALLBACK_VIDEO_WATCHDOG_MS = 10 * 60 * 1000L
         private const val SCHEDULE_EVAL_INTERVAL_MS = 15000L
+        private const val SCHEDULE_REFETCH_INTERVAL_MS = 120000L
+        private const val FOREGROUND_CHECK_INTERVAL_MS = 5000L
     }
 }

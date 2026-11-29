@@ -15,7 +15,15 @@
             android:id="@+id/videoView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:visibility="gone"
+            android:visibility="invisible"
+            app:surface_type="surface_view"
+            app:use_controller="false" />
+
+        <androidx.media3.ui.PlayerView
+            android:id="@+id/videoViewB"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="invisible"
             app:surface_type="surface_view"
             app:use_controller="false" />
 
