@@ -18,6 +18,8 @@ class TelemetryReporter(private val context: Context) {
             val stat = StatFs(context.filesDir.path)
             val freeGb = (stat.availableBytes / (1024.0 * 1024.0 * 1024.0) * 10).roundToInt() / 10.0
             json.put("storageFreeGb", freeGb)
+            json.put("storageTotalBytes", stat.totalBytes)
+            json.put("storageUsedBytes", stat.totalBytes - stat.availableBytes)
         } catch (e: Exception) { }
 
         try {
@@ -25,6 +27,8 @@ class TelemetryReporter(private val context: Context) {
             val info = ActivityManager.MemoryInfo()
             activityManager.getMemoryInfo(info)
             json.put("ramFreeMb", info.availMem / (1024 * 1024))
+            json.put("ramTotalBytes", info.totalMem)
+            json.put("ramUsedBytes", info.totalMem - info.availMem)
         } catch (e: Exception) { }
 
         collectConnection(json)

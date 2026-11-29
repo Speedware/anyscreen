@@ -38,7 +38,6 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private lateinit var prefs: Prefs
     private lateinit var contentCache: ContentCache
     private lateinit var telemetryReporter: TelemetryReporter
-    private lateinit var remoteCommandHandler: RemoteCommandHandler
     private val httpClient = OkHttpClient()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -49,10 +48,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private var socketManager: SocketManager? = null
-    private val players = arrayOfNulls<ExoPlayer>(2)
-    private lateinit var videoViews: Array<androidx.media3.ui.PlayerView>
-    private var activeVideoSlot = 0
-    private var pendingVideoSlot: Int? = null
+    private var exoPlayer: ExoPlayer? = null
     private var playlist: Playlist? = null
     private var currentIndex = 0
     private var lastItem: PlaylistItem? = null
@@ -144,63 +140,187 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         }
     }
 
+    private var lastPreviewPayload: String? = null
+    private val previewPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    private fun sendPreview(payload: JSONObject) {
+        val key = payload.toString()
+        if (key == lastPreviewPayload) return
+        lastPreviewPayload = key
+        socketManager?.sendPreview(payload)
+    }
+
     private fun sendBitmapPreview(bitmap: Bitmap) {
         val stream = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, 50, stream)
         val base64 = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
-        socketManager?.sendPreview("data:image/jpeg;base64,$base64")
+        sendPreview(
+            JSONObject()
+                .put("url", "data:image/jpeg;base64,$base64")
+                .put("width", bitmap.width)
+                .put("height", bitmap.height)
+        )
+    }
+
+    private fun schedulePreviewCapture(delayMs: Long) {
+        mainHandler.removeCallbacks(previewRunnable)
+        mainHandler.postDelayed(previewRunnable, delayMs)
+    }
+
+    private fun previewFrameSize(): android.util.Size? {
+        val container = binding.contentContainer
+        if (container.width <= 0 || container.height <= 0) return null
+        val scale = PREVIEW_MAX_SIDE.toFloat() / maxOf(container.width, container.height)
+        return android.util.Size(
+            maxOf(1, Math.round(container.width * scale)),
+            maxOf(1, Math.round(container.height * scale)),
+        )
+    }
+
+    private fun previewRectOf(view: View, frame: android.util.Size): android.graphics.RectF? {
+        val container = binding.contentContainer
+        var left = 0f
+        var top = 0f
+        var current = view
+        while (current !== container) {
+            left += current.left + current.translationX
+            top += current.top + current.translationY
+            current = current.parent as? View ?: return null
+        }
+        val scale = frame.width.toFloat() / container.width
+        return android.graphics.RectF(left * scale, top * scale, (left + view.width) * scale, (top + view.height) * scale)
+    }
+
+    private fun previewCopySize(target: android.graphics.RectF) = android.util.Size(
+        Math.round(target.width()).coerceIn(1, PREVIEW_MAX_SIDE * 2),
+        Math.round(target.height()).coerceIn(1, PREVIEW_MAX_SIDE * 2),
+    )
+
+    private fun sendFramedPreview(source: Bitmap, target: android.graphics.RectF, frame: android.util.Size) {
+        val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.BLACK)
+        canvas.drawBitmap(source, null, target, previewPaint)
+        sendBitmapPreview(bitmap)
+        bitmap.recycle()
+    }
+
+    private fun sendUprightPreview(screen: Bitmap, frame: android.util.Size, rotation: Float) {
+        if (rotation % 360f == 0f) {
+            sendBitmapPreview(screen)
+            return
+        }
+        val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        canvas.translate(frame.width / 2f, frame.height / 2f)
+        canvas.rotate(-rotation)
+        canvas.drawBitmap(screen, -screen.width / 2f, -screen.height / 2f, previewPaint)
+        sendBitmapPreview(bitmap)
+        bitmap.recycle()
+    }
+
+    @androidx.annotation.RequiresApi(26)
+    private fun copyScreenPreview(visibleView: View, frame: android.util.Size) {
+        val container = binding.contentContainer
+        val bounds = android.graphics.Rect()
+        if (!container.getGlobalVisibleRect(bounds) || bounds.isEmpty) return
+        val rotation = container.rotation
+        val quarterTurn = Math.round(rotation / 90f) % 2 != 0
+        val screen = Bitmap.createBitmap(
+            if (quarterTurn) frame.height else frame.width,
+            if (quarterTurn) frame.width else frame.height,
+            Bitmap.Config.ARGB_8888,
+        )
+        try {
+            android.view.PixelCopy.request(window, bounds, screen, { result ->
+                if (result == android.view.PixelCopy.SUCCESS && !isDestroyed && currentVisibleView === visibleView) {
+                    sendUprightPreview(screen, frame, rotation)
+                }
+                screen.recycle()
+            }, mainHandler)
+        } catch (e: IllegalArgumentException) {
+            screen.recycle()
+        }
+    }
+
+    private fun drawViewPreview(view: View, frame: android.util.Size) {
+        val target = previewRectOf(view, frame) ?: return
+        if (view.width <= 0 || view.height <= 0) return
+        val bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = android.graphics.Canvas(bitmap)
+            canvas.drawColor(android.graphics.Color.BLACK)
+            canvas.translate(target.left, target.top)
+            canvas.scale(target.width() / view.width, target.height() / view.height)
+            view.draw(canvas)
+            sendBitmapPreview(bitmap)
+        } catch (e: Exception) {
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun copyTexturePreview(textureView: TextureView, frame: android.util.Size) {
+        if (!textureView.isAvailable) return
+        val target = previewRectOf(textureView, frame) ?: return
+        val size = previewCopySize(target)
+        val copy = try { textureView.getBitmap(size.width, size.height) } catch (e: Exception) { null } ?: return
+        sendFramedPreview(copy, target, frame)
+        copy.recycle()
+    }
+
+    @androidx.annotation.RequiresApi(24)
+    private fun copySurfacePreview(surfaceView: android.view.SurfaceView, frame: android.util.Size) {
+        if (!surfaceView.holder.surface.isValid) return
+        val target = previewRectOf(surfaceView, frame) ?: return
+        val size = previewCopySize(target)
+        val copy = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+        try {
+            android.view.PixelCopy.request(surfaceView, copy, { result ->
+                if (result == android.view.PixelCopy.SUCCESS && !isDestroyed && currentVisibleView === binding.videoView) {
+                    sendFramedPreview(copy, target, frame)
+                }
+                copy.recycle()
+            }, mainHandler)
+        } catch (e: IllegalArgumentException) {
+            copy.recycle()
+        }
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun captureVideoPreview(frame: android.util.Size) {
+        when (val surface = binding.videoView.videoSurfaceView) {
+            is TextureView -> copyTexturePreview(surface, frame)
+            is android.view.SurfaceView ->
+                if (android.os.Build.VERSION.SDK_INT >= 24) copySurfacePreview(surface, frame)
+                else sendPreview(JSONObject().put("none", true))
+            else -> sendPreview(JSONObject().put("none", true))
+        }
+    }
+
     private fun capturePreview() {
         if (socketManager?.isAuthenticated != true) return
-        val item = lastItem ?: return
-        when (item.type) {
-            "image" -> {
-                val imageView = binding.imageView
-                if (imageView.drawable == null || imageView.width == 0 || imageView.height == 0) return
-                try {
-                    val bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
-                    val canvas = android.graphics.Canvas(bitmap)
-                    canvas.scale(320f / imageView.width, 180f / imageView.height)
-                    imageView.draw(canvas)
-                    sendBitmapPreview(bitmap)
-                } catch (e: Exception) {
-                }
+        val visibleView = currentVisibleView ?: return
+        when {
+            visibleView === binding.idleText ->
+                sendPreview(JSONObject().put("idle", true).put("message", binding.idleText.text.toString()))
+            visibleView === binding.webView -> {
+                val host = binding.webView.url?.let { url -> try { Uri.parse(url).host } catch (e: Exception) { null } }
+                if (!host.isNullOrEmpty()) sendPreview(JSONObject().put("site", host))
             }
-            "video" -> {
-                val surface = videoViews[activeVideoSlot].videoSurfaceView
-                if (surface is android.view.SurfaceView && android.os.Build.VERSION.SDK_INT >= 24) {
-                    if (!surface.holder.surface.isValid) return
-                    val bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888)
-                    try {
-                        android.view.PixelCopy.request(surface, bitmap, { result ->
-                            if (result == android.view.PixelCopy.SUCCESS && !isDestroyed) sendBitmapPreview(bitmap)
-                            bitmap.recycle()
-                        }, mainHandler)
-                    } catch (e: IllegalArgumentException) {
-                        bitmap.recycle()
-                    }
-                    return
-                }
-                val textureView = surface as? TextureView ?: return
-                if (!textureView.isAvailable) return
-                try {
-                    val bitmap = textureView.getBitmap(320, 180) ?: return
-                    sendBitmapPreview(bitmap)
-                } catch (e: Exception) {
-                }
+            visibleView === binding.imageView -> {
+                val frame = previewFrameSize() ?: return
+                if (binding.imageView.drawable == null) return
+                if (android.os.Build.VERSION.SDK_INT >= 26) copyScreenPreview(visibleView, frame)
+                else drawViewPreview(visibleView, frame)
             }
-            "website" -> {
-                val domain = try { Uri.parse(item.url).host ?: item.url } catch (e: Exception) { item.url }
-                socketManager?.sendPreviewSite(domain)
-            }
+            visibleView === binding.videoView -> captureVideoPreview(previewFrameSize() ?: return)
         }
     }
 
     private fun computePlaying(): Boolean {
-        if (videoViews[activeVideoSlot].visibility != View.VISIBLE) return true
-        val player = players[activeVideoSlot] ?: return true
+        if (binding.videoView.visibility != View.VISIBLE) return true
+        val player = exoPlayer ?: return true
         val position = player.currentPosition
         if (lastVideoPositionMs == null) {
             lastVideoPositionMs = position
@@ -237,13 +357,40 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         })
         mainHandler.post(statusRunnable)
         telemetryReporter = TelemetryReporter(this)
-        remoteCommandHandler = RemoteCommandHandler(this)
 
         binding.webView.settings.javaScriptEnabled = true
 
-        videoViews = arrayOf(binding.videoView, binding.videoViewB)
-        players[0] = buildPlayer(0, videoViews[0])
-        players[1] = buildPlayer(1, videoViews[1])
+        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2000, 5000, 250, 500)
+            .setTargetBufferBytes(8 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        exoPlayer = ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .build().also { player ->
+                binding.videoView.player = player
+                player.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_ENDED) {
+                            clearVideoWatchdog()
+                            advance()
+                        } else if (state == Player.STATE_READY) {
+                            reveal(binding.videoView)
+                            val duration = player.duration
+                            if (duration != C.TIME_UNSET && duration > 0) {
+                                scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
+                            }
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        clearVideoWatchdog()
+                        scheduleAdvance(3000)
+                    }
+                })
+            }
 
         prefs.schedulePlanJson?.let { json ->
             try {
@@ -262,53 +409,6 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             it.listener = this
             it.connectAuthenticated(deviceId, token)
         }
-    }
-
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun buildPlayer(index: Int, playerView: androidx.media3.ui.PlayerView): ExoPlayer {
-        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
-            .setEnableDecoderFallback(true)
-        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2000, 5000, 250, 500)
-            .setTargetBufferBytes(8 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .build()
-        return ExoPlayer.Builder(this, renderers)
-            .setLoadControl(loadControl)
-            .build().also { player ->
-                playerView.player = player
-                player.addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_ENDED && index == activeVideoSlot) {
-                            clearVideoWatchdog()
-                            advance()
-                        } else if (state == Player.STATE_READY && (index == activeVideoSlot || index == pendingVideoSlot)) {
-                            val duration = player.duration
-                            if (duration != C.TIME_UNSET && duration > 0) {
-                                scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
-                            }
-                        }
-                    }
-
-                    override fun onRenderedFirstFrame() {
-                        if (pendingVideoSlot == index) swapToVideoSlot(index)
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (index != activeVideoSlot && index != pendingVideoSlot) return
-                        if (pendingVideoSlot == index) pendingVideoSlot = null
-                        clearVideoWatchdog()
-                        scheduleAdvance(3000)
-                    }
-                })
-            }
-    }
-
-    private fun swapToVideoSlot(index: Int) {
-        pendingVideoSlot = null
-        if (activeVideoSlot == index) return
-        activeVideoSlot = index
-        reveal(videoViews[index])
     }
 
     private fun applyImmersiveMode() {
@@ -368,6 +468,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         fetchSchedulePlan()
         mainHandler.removeCallbacks(heartbeatRunnable)
         mainHandler.post(heartbeatRunnable)
+        lastPreviewPayload = null
         mainHandler.removeCallbacks(previewRunnable)
         mainHandler.post(previewRunnable)
     }
@@ -406,8 +507,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 socketManager?.sendCommandAck(type, JSONObject().put("ok", true))
             }
             else -> {
-                val result = remoteCommandHandler.handle(type, payload)
-                socketManager?.sendCommandAck(type, result)
+                socketManager?.sendCommandAck(type, JSONObject().put("ok", false).put("error", "Unknown command: $type"))
             }
         }
     }
@@ -491,8 +591,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun applyAutoscale(autoscale: Boolean) {
         binding.imageView.scaleType = if (autoscale) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
-        val mode = if (autoscale) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
-        videoViews.forEach { it.resizeMode = mode }
+        binding.videoView.resizeMode = if (autoscale) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
 
     private fun playCurrent() {
@@ -500,6 +599,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val items = playlist?.items
         if (items.isNullOrEmpty()) {
             lastItem = null
+            binding.idleText.text = if (schedulePlan?.useSchedule == true) "No scheduled automation is set up for this period" else "Waiting for content"
             reveal(binding.idleText)
             sendHeartbeat()
             return
@@ -534,14 +634,14 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     private fun reveal(newView: View) {
+        schedulePreviewCapture(if (newView === binding.idleText) 0L else PREVIEW_AFTER_CHANGE_MS)
         val previous = currentVisibleView
         if (previous === newView) return
         newView.visibility = View.VISIBLE
-        (videoViews.toList() + listOf(binding.imageView, binding.webView, binding.idleText)).forEach { v ->
+        listOf(binding.videoView, binding.imageView, binding.webView, binding.idleText).forEach { v ->
             if (v !== newView) v.visibility = View.INVISIBLE
         }
-        val previousVideoSlot = videoViews.indexOf(previous)
-        if (previousVideoSlot >= 0) players[previousVideoSlot]?.pause()
+        if (previous === binding.videoView) exoPlayer?.pause()
         if (previous === binding.webView) binding.webView.loadUrl("about:blank")
         currentVisibleView = newView
     }
@@ -550,24 +650,19 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val file = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
         val uri = Uri.fromFile(file)
         scheduleVideoWatchdog(FALLBACK_VIDEO_WATCHDOG_MS)
-        val activePlayer = players[activeVideoSlot] ?: return
-        val isActiveLoop = currentVisibleView === videoViews[activeVideoSlot] &&
-            activePlayer.currentMediaItem?.localConfiguration?.uri == uri &&
-            activePlayer.playbackState != Player.STATE_IDLE
-        if (isActiveLoop) {
-            activePlayer.volume = if (item.muted) 0f else 1f
-            activePlayer.seekTo(0)
-            activePlayer.playWhenReady = true
-            val duration = activePlayer.duration
+        val player = exoPlayer ?: return
+        if (player.currentMediaItem?.localConfiguration?.uri == uri && player.playbackState != Player.STATE_IDLE) {
+            player.volume = if (item.muted) 0f else 1f
+            player.seekTo(0)
+            player.playWhenReady = true
+            reveal(binding.videoView)
+            val duration = player.duration
             if (duration != C.TIME_UNSET && duration > 0) scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
         } else {
-            val nextSlot = 1 - activeVideoSlot
-            val nextPlayer = players[nextSlot] ?: return
-            pendingVideoSlot = nextSlot
-            nextPlayer.setMediaItem(MediaItem.fromUri(uri))
-            nextPlayer.volume = if (item.muted) 0f else 1f
-            nextPlayer.prepare()
-            nextPlayer.playWhenReady = true
+            player.setMediaItem(MediaItem.fromUri(uri))
+            player.volume = if (item.muted) 0f else 1f
+            player.prepare()
+            player.playWhenReady = true
         }
     }
 
@@ -662,12 +757,14 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         if (::contentCache.isInitialized) contentCache.close()
         httpClient.dispatcher.cancelAll()
         socketManager?.disconnect()
-        players.forEach { it?.release() }
+        exoPlayer?.release()
     }
 
     companion object {
         private const val HEARTBEAT_INTERVAL_MS = 5000L
         private const val PREVIEW_INTERVAL_MS = 15000L
+        private const val PREVIEW_AFTER_CHANGE_MS = 1000L
+        private const val PREVIEW_MAX_SIDE = 320
         private const val VIDEO_STALL_GRACE_MS = 15000L
         private const val FALLBACK_VIDEO_WATCHDOG_MS = 10 * 60 * 1000L
         private const val SCHEDULE_EVAL_INTERVAL_MS = 15000L

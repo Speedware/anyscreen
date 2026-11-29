@@ -3,7 +3,8 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { getPlaylistWithItems } = require('../services/resolvePlaylist');
-const { notifyPlaylistViewers } = require('../ws/deviceNamespace');
+const { notifyAllDevices } = require('../ws/deviceNamespace');
+const { tick } = require('../services/scheduler');
 
 const router = express.Router();
 
@@ -29,10 +30,10 @@ router.post('/', requireAuth, requireAdmin, (req, res) => {
 router.patch('/:id', requireAuth, requireAdmin, (req, res) => {
   const playlist = db.prepare('SELECT * FROM playlists WHERE id = ?').get(req.params.id);
   if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
-  const { name, muteAudio } = req.body || {};
-  db.prepare("UPDATE playlists SET name = ?, mute_audio = ?, updated_at = datetime('now') WHERE id = ?")
-    .run(name ?? playlist.name, muteAudio !== undefined ? (muteAudio ? 1 : 0) : playlist.mute_audio, playlist.id);
-  notifyPlaylistViewers(req.app.get('io'), playlist.id);
+  const { name } = req.body || {};
+  db.prepare("UPDATE playlists SET name = ?, updated_at = datetime('now') WHERE id = ?")
+    .run(name ?? playlist.name, playlist.id);
+  notifyAllDevices(req.app.get('io'));
   res.json({ playlist: getPlaylistWithItems(playlist.id) });
 });
 
@@ -57,12 +58,14 @@ router.put('/:id/items', requireAuth, requireAdmin, (req, res) => {
     throw err;
   }
 
-  notifyPlaylistViewers(req.app.get('io'), playlist.id);
+  notifyAllDevices(req.app.get('io'));
   res.json({ playlist: getPlaylistWithItems(playlist.id) });
 });
 
 router.delete('/:id', requireAuth, requireAdmin, (req, res) => {
   db.prepare('DELETE FROM playlists WHERE id = ?').run(req.params.id);
+  tick(req.app.get('io'));
+  notifyAllDevices(req.app.get('io'));
   res.status(204).end();
 });
 

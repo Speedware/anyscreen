@@ -114,15 +114,7 @@ class SocketManager(private val serverUrl: String) {
         socket?.emit("heartbeat", payload)
     }
 
-    fun sendPreview(url: String) {
-        val payload = JSONObject()
-        payload.put("url", url)
-        socket?.emit("preview", payload)
-    }
-
-    fun sendPreviewSite(domain: String) {
-        val payload = JSONObject()
-        payload.put("site", domain)
+    fun sendPreview(payload: JSONObject) {
         socket?.emit("preview", payload)
     }
 

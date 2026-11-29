@@ -11,7 +11,8 @@ data class SchedulePlanItem(
     val startTime: String,
     val endTime: String,
     val timezone: String,
-    val priority: Int,
+    val startDate: String?,
+    val endDate: String?,
     val updatedAt: String,
     val playable: Playlist?,
 )
@@ -21,37 +22,35 @@ data class SchedulePlan(
     val default: Playlist?,
     val rotation: Int,
     val autoscale: Boolean,
+    val useSchedule: Boolean,
 ) {
     fun resolveNow(now: Long = System.currentTimeMillis()): Pair<String?, Playlist?> {
         var best: SchedulePlanItem? = null
         for (schedule in schedules) {
-            val (day, time) = zonedDayAndTime(now, schedule.timezone)
-            if (day !in schedule.daysOfWeek) continue
-            if (!inWindow(time, schedule.startTime, schedule.endTime)) continue
-            if (best == null || schedule.priority > best!!.priority ||
-                (schedule.priority == best!!.priority && schedule.updatedAt > best!!.updatedAt)
-            ) {
-                best = schedule
-            }
+            if (!isActive(schedule, now)) continue
+            if (best == null || schedule.updatedAt > best.updatedAt) best = schedule
         }
-        return if (best != null) best!!.id to best!!.playable else null to default
+        return if (best != null) best.id to best.playable else null to default
     }
 
     companion object {
-        private fun zonedDayAndTime(nowMs: Long, timezone: String): Pair<Int, String> {
-            val tz = TimeZone.getTimeZone(timezone)
-            val cal = Calendar.getInstance(tz)
-            cal.timeInMillis = nowMs
-            val day = cal.get(Calendar.DAY_OF_WEEK) - 1
+        private fun isActive(schedule: SchedulePlanItem, now: Long): Boolean {
+            val start = schedule.startTime
+            val end = schedule.endTime
+            if (start == end) return false
+            val cal = Calendar.getInstance(TimeZone.getTimeZone(schedule.timezone)).apply { timeInMillis = now }
             val time = String.format(Locale.US, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
-            return day to time
+            val showing = if (start < end) time >= start && (time < end || end == "23:59") else time >= start || time < end
+            if (!showing) return false
+            if (schedule.endDate != null && localDate(cal) > schedule.endDate) return false
+            if (start > end && time < end) cal.add(Calendar.DAY_OF_MONTH, -1)
+            if (schedule.startDate != null && localDate(cal) < schedule.startDate) return false
+            return cal.get(Calendar.DAY_OF_WEEK) - 1 in schedule.daysOfWeek
         }
 
-        private fun inWindow(current: String, start: String, end: String): Boolean {
-            if (start == end) return false
-            return if (start < end) current >= start && current < end
-            else current >= start || current < end
-        }
+        private fun localDate(cal: Calendar): String = String.format(
+            Locale.US, "%04d-%02d-%02d", cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH),
+        )
 
         fun fromResponse(body: String, baseUrl: String): SchedulePlan {
             val root = JSONObject(body)
@@ -69,7 +68,8 @@ data class SchedulePlan(
                         startTime = s.getString("startTime"),
                         endTime = s.getString("endTime"),
                         timezone = s.optString("timezone", "UTC"),
-                        priority = s.optInt("priority", 0),
+                        startDate = if (s.isNull("startDate")) null else s.getString("startDate"),
+                        endDate = if (s.isNull("endDate")) null else s.getString("endDate"),
                         updatedAt = s.optString("updatedAt", ""),
                         playable = parsePlayable(s.optJSONObject("playable"), baseUrl),
                     )
@@ -81,6 +81,7 @@ data class SchedulePlan(
                 default = parsePlayable(root.optJSONObject("default"), baseUrl),
                 rotation = rotation,
                 autoscale = root.optBoolean("autoscale", true),
+                useSchedule = root.optBoolean("useSchedule", false),
             )
         }
     }

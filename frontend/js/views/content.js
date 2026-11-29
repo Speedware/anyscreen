@@ -1,13 +1,28 @@
 import { api } from '../api.js';
 import { ws } from '../ws.js';
+import { refreshPage } from '../app.js';
 import { escapeHtml, formatSize } from '../utils.js';
+import { icon, typeIcon } from '../icons.js';
+import { openModal, confirmDialog, toast, emptyState, errorBanner } from '../ui.js';
 
-const TYPE_ICON = { video: '🎬', image: '🖼️', website: '🌐' };
+const MAX_UPLOAD_FILES = 15;
+const TYPE_LABELS = { image: 'Image', video: 'Video', website: 'Website' };
+
+let pendingRestore = null;
+
+const typeLabel = (type) => TYPE_LABELS[type] ?? type;
 
 function statusBadgeHtml(c) {
-  if (c.type !== 'video') return '';
-  if (c.processingStatus === 'processing') return '<span class="badge processing">Processing</span>';
-  return c.optimized ? '<span class="badge optimized">Optimized</span>' : '';
+  return c.processingStatus === 'processing' ? '<span class="badge processing">Processing</span>' : '';
+}
+
+function detailsText(c) {
+  return [typeLabel(c.type), c.durationSeconds ? `${c.durationSeconds}s` : null].filter(Boolean).join(' · ');
+}
+
+function formatClock(seconds) {
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
 function downloadName(c) {
@@ -15,73 +30,133 @@ function downloadName(c) {
   return ext && !c.name.toLowerCase().endsWith(ext.toLowerCase()) ? c.name + ext : c.name;
 }
 
-function downloadLinkHtml(c) {
-  if (c.source !== 'upload') return '';
-  return `<a class="secondary" href="${escapeHtml(c.url)}" download="${escapeHtml(downloadName(c))}" data-download>Download</a>`;
-}
-
 function rowHtml(c, isAdmin) {
-  const details = `${c.type}${c.durationSeconds ? ` · ${c.durationSeconds}s` : ''}${c.muted ? ' · muted' : ''}`;
   return `
-    <tr class="clickable-row" data-content-row="${c.id}">
-      <td>${TYPE_ICON[c.type]} ${escapeHtml(c.name)}</td>
-      <td class="text-dim">${details}</td>
-      <td data-status>${statusBadgeHtml(c)}</td>
-      <td style="text-align:right;white-space:nowrap">
-        ${downloadLinkHtml(c)}${isAdmin ? `
-        <button class="secondary" data-edit="${c.id}">Edit</button>
-        <button class="danger" data-delete="${c.id}">Delete</button>
-      ` : ''}</td>
+    <tr class="clickable-row" data-content-row="${escapeHtml(c.id)}">
+      <td class="col-name"><div class="cell-main">${typeIcon(c.type, 16)}<button type="button" class="name row-link" data-select>${escapeHtml(c.name)}</button><span data-status>${statusBadgeHtml(c)}</span></div></td>
+      <td class="col-details text-dim nowrap">${escapeHtml(detailsText(c))}</td>
+      <td class="actions-cell"><div class="row-actions">
+        ${c.source === 'upload' ? `<a class="icon-btn sm" href="${escapeHtml(c.url)}" download="${escapeHtml(downloadName(c))}" data-download title="Download" aria-label="Download ${escapeHtml(c.name)}">${icon('download', 16)}</a>` : ''}
+        ${isAdmin ? `
+          <button type="button" class="icon-btn sm" data-edit="${escapeHtml(c.id)}" title="Edit" aria-label="Edit ${escapeHtml(c.name)}">${icon('pencil', 16)}</button>
+          <button type="button" class="icon-btn sm danger-icon" data-delete="${escapeHtml(c.id)}" title="Delete" aria-label="Delete ${escapeHtml(c.name)}">${icon('trash', 16)}</button>
+        ` : ''}
+      </div></td>
     </tr>
   `;
 }
 
-function previewPanelHtml(item) {
-  if (!item) return '<div class="empty-state">Click a row to preview it here.</div>';
+function metaHtml(item, media) {
+  const parts = [typeLabel(item.type)];
+  if (media.width && media.height) parts.push(`${media.width} × ${media.height}`);
+  if (media.duration) parts.push(formatClock(media.duration));
+  else if (item.durationSeconds) parts.push(`${item.durationSeconds}s`);
+  return `<span>${escapeHtml(parts.join(' · '))}</span>${statusBadgeHtml(item)}`;
+}
 
-  let media = '';
-  if (item.type === 'video') {
-    media = `<video src="${escapeHtml(item.url)}" controls style="width:100%;max-height:280px;background:#000;border-radius:8px"></video>`;
-  } else if (item.type === 'image') {
-    media = `<img src="${escapeHtml(item.url)}" alt="" class="zoomable" data-fullscreen title="Click to view full screen" style="width:100%;max-height:280px;object-fit:contain;background:#000;border-radius:8px" />`;
-  } else {
-    media = `
-      <iframe src="${escapeHtml(item.url)}" style="width:100%;height:280px;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>
-      <p class="text-dim" style="font-size:12px;margin-top:6px">Some sites block embedding — if it looks blank, <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener">open it directly</a>.</p>
-    `;
+function hostOf(url) {
+  try {
+    return new URL(url, location.href).host;
+  } catch {
+    return url;
   }
+}
 
+function mediaHtml(item) {
+  const src = escapeHtml(item.url);
+  if (item.type === 'video') return `<video src="${src}" controls preload="metadata" playsinline data-media></video>`;
+  if (item.type === 'image') return `<img src="${src}" alt="${escapeHtml(item.name)}" class="zoomable" title="Full screen" data-media data-fullscreen />`;
   return `
-    <div class="preview-media">${media}</div>
-    <h3 style="margin-bottom:4px">${TYPE_ICON[item.type]} ${escapeHtml(item.name)}</h3>
-    <div class="text-dim" style="font-size:13px">
-      ${item.type}${item.durationSeconds ? ` · ${item.durationSeconds}s` : ''}${item.muted ? ' · muted' : ''}
-    </div>
-    ${item.source === 'upload' || item.type === 'image' ? `
-    <div class="flex-row" style="margin-top:12px">
-      ${item.type === 'image' ? '<button class="secondary" data-fullscreen>Full screen</button>' : ''}
-      ${downloadLinkHtml(item)}
-    </div>` : ''}
+    <div class="preview-placeholder">${icon('globe', 22)}<span>${escapeHtml(hostOf(item.url))}</span></div>
+    <iframe src="${src}" title="${escapeHtml(item.name)}" data-media></iframe>
   `;
 }
 
-function openImageViewer(url) {
+function actionsHtml(item) {
+  const actions = [];
+  if (item.type === 'image' || item.type === 'video') {
+    actions.push(`<button type="button" class="secondary small" data-fullscreen>${icon(item.type, 15)}<span>Full screen</span></button>`);
+  }
+  if (item.type === 'website') {
+    actions.push(`<a class="secondary small btn" href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${icon('globe', 15)}<span>Open</span></a>`);
+  }
+  if (item.source === 'upload') {
+    actions.push(`<a class="secondary small btn" href="${escapeHtml(item.url)}" download="${escapeHtml(downloadName(item))}">${icon('download', 15)}<span>Download</span></a>`);
+  }
+  return actions.join('');
+}
+
+function previewHtml(item, withTitle) {
+  const source = item.source === 'upload' ? 'Uploaded file' : item.url;
+  return `
+    <div class="preview-stage" data-stage>${mediaHtml(item)}</div>
+    <div class="preview-info">
+      ${withTitle ? `<h2 class="preview-title" title="${escapeHtml(item.name)}">${typeIcon(item.type, 16)}<span>${escapeHtml(item.name)}</span></h2>` : ''}
+      <div class="preview-meta" data-meta>${metaHtml(item, {})}</div>
+      <div class="preview-source" title="${escapeHtml(source)}">${escapeHtml(source)}</div>
+      <div class="preview-actions">${actionsHtml(item)}</div>
+    </div>
+  `;
+}
+
+function bindPreview(container, item) {
+  const stage = container.querySelector('[data-stage]');
+  const media = stage.querySelector('[data-media]');
+  const meta = container.querySelector('[data-meta]');
+  const info = {};
+  const refreshMeta = () => { meta.innerHTML = metaHtml(item, info); };
+
+  media.addEventListener('error', () => {
+    stage.innerHTML = `<div class="preview-error">${icon('alert', 20)}<span>Preview unavailable</span></div>`;
+    container.querySelectorAll('button[data-fullscreen]').forEach((btn) => { btn.disabled = true; });
+  });
+  if (item.type === 'image') {
+    media.addEventListener('load', () => {
+      if (!media.naturalWidth) return;
+      info.width = media.naturalWidth;
+      info.height = media.naturalHeight;
+      refreshMeta();
+    });
+  } else if (item.type === 'video') {
+    media.addEventListener('loadedmetadata', () => {
+      info.width = media.videoWidth;
+      info.height = media.videoHeight;
+      if (Number.isFinite(media.duration)) info.duration = media.duration;
+      refreshMeta();
+    });
+  } else {
+    stage.classList.add('is-loading');
+    media.addEventListener('load', () => stage.classList.remove('is-loading'), { once: true });
+  }
+
+  container.querySelectorAll('[data-fullscreen]').forEach((el) => el.addEventListener('click', () => {
+    if (item.type === 'image') openImageViewer(item);
+    else stage.querySelector('video')?.requestFullscreen?.().catch(() => {});
+  }));
+  return refreshMeta;
+}
+
+function openImageViewer(item) {
   const viewer = document.createElement('div');
   viewer.className = 'image-viewer';
-  viewer.innerHTML = `<img src="${escapeHtml(url)}" alt="" />`;
+  viewer.innerHTML = `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.name)}" />`;
   document.body.appendChild(viewer);
 
   const close = () => {
-    document.removeEventListener('keydown', onKey);
+    document.removeEventListener('keydown', onKey, true);
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     if (document.fullscreenElement === viewer) document.exitFullscreen().catch(() => {});
     viewer.remove();
   };
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const onKey = (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    close();
+  };
   const onFullscreenChange = () => { if (!document.fullscreenElement) close(); };
 
   viewer.addEventListener('click', close);
-  document.addEventListener('keydown', onKey);
+  document.addEventListener('keydown', onKey, true);
   viewer.requestFullscreen?.()
     .then(() => document.addEventListener('fullscreenchange', onFullscreenChange))
     .catch(() => {});
@@ -89,143 +164,217 @@ function openImageViewer(url) {
 
 export async function renderContent(root) {
   const { content } = await api.get('/content');
+  if (!root.isConnected) return;
+  const restore = pendingRestore;
+  pendingRestore = null;
   const isAdmin = api.getUser()?.role === 'admin';
+  const byId = (id) => content.find((c) => c.id === id);
   let selectedId = null;
+  let pane = null;
+  let dialog = null;
 
   root.innerHTML = `
     <div class="page-header">
-      <h1 class="mt-0">Content</h1>
+      <div class="page-title"><h1>Content</h1></div>
       ${isAdmin ? `
-      <div class="flex-row">
-        <button class="secondary" id="add-url">Add website / URL</button>
-        <button id="upload-file">Upload file</button>
+      <div class="page-actions">
+        <button type="button" class="secondary" id="add-url" title="Add URL">${icon('globe', 17)}<span class="btn-label">Add URL</span></button>
+        <button type="button" id="upload-file" title="Upload">${icon('upload', 17)}<span class="btn-label">Upload</span></button>
       </div>` : ''}
     </div>
-    <div class="content-layout">
-      <div class="card content-list">
-        ${content.length === 0
-          ? '<div class="empty-state">No content yet. Upload a video/image or add a website URL.</div>'
-          : `<table>
-               <thead><tr><th>Name</th><th>Details</th><th>Status</th><th></th></tr></thead>
-               <tbody>${content.map((c) => rowHtml(c, isAdmin)).join('')}</tbody>
-             </table>`}
+    <div class="content-layout${content.length ? '' : ' is-empty'}">
+      <div class="card flush content-list">
+        ${content.length === 0 ? emptyState('image', 'No content') : `
+        <div class="table-wrap" data-list>
+          <table class="content-table">
+            <thead><tr><th class="col-name">Name</th><th class="col-details">Details</th><th class="actions-cell"></th></tr></thead>
+            <tbody>${content.map((c) => rowHtml(c, isAdmin)).join('')}</tbody>
+          </table>
+        </div>`}
       </div>
-      <div class="card content-preview" id="content-preview">${previewPanelHtml(null)}</div>
+      ${content.length ? '<aside class="card content-preview" id="content-preview" aria-label="Preview"></aside>' : ''}
     </div>
   `;
 
-  document.getElementById('upload-file')?.addEventListener('click', () => openUploadModal(root));
-  document.getElementById('add-url')?.addEventListener('click', () => openUrlModal(root));
+  const listEl = root.querySelector('[data-list]');
+  const tbody = listEl?.querySelector('tbody');
+  const paneEl = root.querySelector('#content-preview');
+  const paneVisible = () => !!paneEl && getComputedStyle(paneEl).display !== 'none';
 
-  function selectRow(id) {
-    selectedId = id;
-    const item = content.find((c) => c.id === id);
-    document.getElementById('content-preview').innerHTML = previewPanelHtml(item);
-    root.querySelectorAll('tr.clickable-row').forEach((row) => row.classList.toggle('selected', row.dataset.contentRow === id));
+  const reload = () => {
+    if (!root.isConnected) return;
+    const active = document.activeElement;
+    const focusRow = tbody?.contains(active) ? active.closest('[data-content-row]')?.dataset.contentRow : null;
+    const focusControl = focusRow ? ['data-select', 'data-edit', 'data-delete', 'data-download'].find((attr) => active.hasAttribute(attr)) : null;
+    pendingRestore = { selectedId, scrollTop: listEl?.scrollTop ?? 0, focusRow, focusControl };
+    refreshPage();
+  };
+
+  root.querySelector('#upload-file')?.addEventListener('click', () => openUploadModal(reload));
+  root.querySelector('#add-url')?.addEventListener('click', () => openUrlModal(reload));
+
+  function renderPane() {
+    if (!paneEl) return;
+    const item = paneVisible() ? byId(selectedId) : null;
+    if ((item?.id ?? null) === (pane?.id ?? null) && paneEl.firstElementChild) return;
+    if (item) {
+      paneEl.innerHTML = previewHtml(item, true);
+      pane = { id: item.id, refreshMeta: bindPreview(paneEl, item) };
+    } else {
+      paneEl.innerHTML = emptyState('image', 'Select a file to preview');
+      pane = null;
+    }
   }
 
-  root.querySelectorAll('[data-content-row]').forEach((row) =>
-    row.addEventListener('click', (e) => {
-      if (e.target.closest('[data-edit], [data-delete], [data-download]')) return;
-      selectRow(row.dataset.contentRow);
-    }));
+  function openPreviewDialog(item) {
+    const { modal, close } = openModal({
+      title: item.name,
+      content: previewHtml(item, false),
+      wide: true,
+      onClose: () => { if (dialog?.close === close) dialog = null; },
+    });
+    modal.classList.add('content-preview-modal');
+    dialog = { id: item.id, close, refreshMeta: bindPreview(modal, item) };
+  }
 
-  document.getElementById('content-preview').addEventListener('click', (e) => {
-    if (!e.target.closest('[data-fullscreen]')) return;
-    const item = content.find((c) => c.id === selectedId);
-    if (item?.type === 'image') openImageViewer(item.url);
-  });
+  function select(id, { open = true } = {}) {
+    const item = byId(id);
+    if (!item) return;
+    selectedId = id;
+    tbody.querySelector('tr.selected')?.classList.remove('selected');
+    tbody.querySelector('[data-select][aria-current]')?.removeAttribute('aria-current');
+    const row = tbody.querySelector(`tr[data-content-row="${CSS.escape(id)}"]`);
+    row?.classList.add('selected');
+    row?.querySelector('[data-select]')?.setAttribute('aria-current', 'true');
+    if (paneVisible()) renderPane();
+    else if (open) openPreviewDialog(item);
+  }
 
-  root.querySelectorAll('[data-edit]').forEach((btn) =>
-    btn.addEventListener('click', () => openEditModal(root, content.find((c) => c.id === btn.dataset.edit))));
-
-  root.querySelectorAll('[data-delete]').forEach((btn) =>
-    btn.addEventListener('click', async () => {
-      if (!confirm('Delete this content item? It will be removed from any playlists using it.')) return;
-      await api.del(`/content/${btn.dataset.delete}`);
-      renderContent(root);
-    }));
-
-  ws.on('content:status', ({ id, status, optimized }) => {
-    const item = content.find((c) => c.id === id);
-    if (item) {
-      item.processingStatus = status;
-      item.optimized = optimized;
+  async function removeItem(item) {
+    if (!item || !await confirmDialog({ title: 'Delete file?', message: item.name })) return;
+    try {
+      await api.del(`/content/${item.id}`);
+      reload();
+    } catch (err) {
+      toast(err.message);
     }
-    const cell = root.querySelector(`tr[data-content-row="${id}"] [data-status]`);
-    if (cell && item) cell.innerHTML = statusBadgeHtml(item);
-    if (selectedId === id) document.getElementById('content-preview').innerHTML = previewPanelHtml(item);
+  }
+
+  tbody?.addEventListener('click', (e) => {
+    const editBtn = e.target.closest('[data-edit]');
+    if (editBtn) {
+      openEditModal(byId(editBtn.dataset.edit), reload);
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-delete]');
+    if (deleteBtn) {
+      removeItem(byId(deleteBtn.dataset.delete));
+      return;
+    }
+    if (e.target.closest('a, button:not([data-select])')) return;
+    const row = e.target.closest('[data-content-row]');
+    if (row) select(row.dataset.contentRow);
+  });
+
+  tbody?.addEventListener('keydown', (e) => {
+    const current = e.target.closest('[data-select]');
+    if (!current || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const rows = [...tbody.rows];
+    const index = rows.indexOf(current.closest('tr'));
+    const target = { ArrowDown: rows[index + 1], ArrowUp: rows[index - 1], Home: rows[0], End: rows.at(-1) }[e.key];
+    if (!target) return;
+    target.querySelector('[data-select]').focus();
+    if (paneVisible()) select(target.dataset.contentRow);
+  });
+
+  if (restore?.selectedId && byId(restore.selectedId)) select(restore.selectedId, { open: false });
+  if (listEl && restore) listEl.scrollTop = restore.scrollTop;
+  if (restore?.focusControl) {
+    tbody?.querySelector(`tr[data-content-row="${CSS.escape(restore.focusRow)}"] [${restore.focusControl}]`)?.focus({ preventScroll: true });
+  }
+  renderPane();
+
+  if (paneEl) {
+    let wide = paneVisible();
+    const observer = new ResizeObserver(() => {
+      if (!root.isConnected) {
+        observer.disconnect();
+        return;
+      }
+      const visible = paneVisible();
+      if (visible === wide) return;
+      wide = visible;
+      if (visible) dialog?.close();
+      renderPane();
+    });
+    observer.observe(root);
+  }
+
+  ws.on('content:status', ({ id, status }) => {
+    const item = byId(id);
+    if (!item || !root.isConnected) return;
+    item.processingStatus = status;
+    const cell = tbody?.querySelector(`tr[data-content-row="${CSS.escape(id)}"] [data-status]`);
+    if (cell) cell.innerHTML = statusBadgeHtml(item);
+    if (pane?.id === id) pane.refreshMeta();
+    if (dialog?.id === id) dialog.refreshMeta();
   });
 }
 
-function modal(root, innerHtml) {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal-overlay';
-  overlay.innerHTML = `<div class="modal">${innerHtml}</div>`;
-  document.body.appendChild(overlay);
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
-  return overlay;
-}
-
-const MAX_UPLOAD_FILES = 15;
-
-function openUploadModal(root) {
-  const overlay = modal(root, `
-    <h2 class="mt-0">Upload file</h2>
-    <div id="modal-error"></div>
-    <form id="upload-form">
-      <div class="field">
-        <label>File(s) — video or image, up to ${MAX_UPLOAD_FILES} at once</label>
-        <div class="dropzone" id="dropzone" tabindex="0">
-          <input type="file" name="files" accept="video/*,image/*" id="upload-input" multiple hidden />
-          <div id="dropzone-prompt">
-            <div class="dropzone-icon">⬆</div>
-            <div>Drag &amp; drop files here, or click to browse</div>
-          </div>
-          <div id="dropzone-file" class="dropzone-file" style="display:none">
-            <div id="dropzone-filelist" style="flex:1;max-height:140px;overflow:auto;text-align:left"></div>
-            <button type="button" class="secondary" id="dropzone-clear">Change</button>
+function openUploadModal(onDone) {
+  const { modal, close } = openModal({
+    title: 'Upload',
+    content: `
+      <div data-error></div>
+      <form id="upload-form">
+        <div class="field">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose files">
+            <input type="file" name="files" accept="video/*,image/*" id="upload-input" multiple hidden />
+            <div id="dropzone-prompt">
+              <div class="dropzone-icon">${icon('upload', 22)}</div>
+              <div>Drop files or browse</div>
+              <div class="text-faint" style="font-size:12px">Up to ${MAX_UPLOAD_FILES}</div>
+            </div>
+            <div id="dropzone-file" class="dropzone-file" hidden>
+              <div id="dropzone-filelist" class="dropzone-filelist"></div>
+              <button type="button" class="secondary small" id="dropzone-clear">Change</button>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="field" id="name-field">
-        <label>Name</label>
-        <input name="name" placeholder="Defaults to file name" />
-      </div>
-      <div class="field" id="mute-field" style="display:none">
-        <label><input type="checkbox" name="muted" style="width:auto" /> Mute audio</label>
-      </div>
-      <div class="field" id="progress-field" style="display:none">
-        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
-        <div class="text-dim" id="progress-label" style="margin-top:6px;font-size:12px"></div>
-      </div>
-      <div class="modal-actions">
-        <button type="button" class="secondary" id="cancel">Cancel</button>
-        <button type="submit" id="upload-submit">Upload</button>
-      </div>
-    </form>
-  `);
+        <div class="field" id="name-field">
+          <label for="upload-name">Name</label>
+          <input id="upload-name" name="name" autocomplete="off" />
+        </div>
+        <div class="field" id="progress-field" hidden>
+          <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+          <div class="text-dim" id="progress-label" style="margin-top:8px;font-size:12px"></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="secondary" data-close>Cancel</button>
+          <button type="submit" id="upload-submit">Upload</button>
+        </div>
+      </form>
+    `,
+  });
 
-  const dropzone = overlay.querySelector('#dropzone');
-  const fileInput = overlay.querySelector('#upload-input');
-  const promptEl = overlay.querySelector('#dropzone-prompt');
-  const fileEl = overlay.querySelector('#dropzone-file');
-  const filelistEl = overlay.querySelector('#dropzone-filelist');
-  const nameField = overlay.querySelector('#name-field');
-  const muteField = overlay.querySelector('#mute-field');
-  const progressField = overlay.querySelector('#progress-field');
-  const progressFill = overlay.querySelector('#progress-fill');
-  const progressLabel = overlay.querySelector('#progress-label');
-  const submitBtn = overlay.querySelector('#upload-submit');
-  const errorBox = overlay.querySelector('#modal-error');
-
-  overlay.querySelector('#cancel').addEventListener('click', () => overlay.remove());
+  const dropzone = modal.querySelector('#dropzone');
+  const fileInput = modal.querySelector('#upload-input');
+  const promptEl = modal.querySelector('#dropzone-prompt');
+  const fileEl = modal.querySelector('#dropzone-file');
+  const filelistEl = modal.querySelector('#dropzone-filelist');
+  const nameField = modal.querySelector('#name-field');
+  const progressField = modal.querySelector('#progress-field');
+  const progressFill = modal.querySelector('#progress-fill');
+  const progressLabel = modal.querySelector('#progress-label');
+  const submitBtn = modal.querySelector('#upload-submit');
+  const errorBox = modal.querySelector('[data-error]');
 
   function selectFiles(fileList) {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
     if (files.length > MAX_UPLOAD_FILES) {
-      errorBox.innerHTML = `<div class="error-banner">Choose at most ${MAX_UPLOAD_FILES} files at once (selected ${files.length}).</div>`;
+      errorBox.innerHTML = errorBanner(`Choose at most ${MAX_UPLOAD_FILES} files at once (selected ${files.length}).`);
       return;
     }
     errorBox.innerHTML = '';
@@ -234,14 +383,13 @@ function openUploadModal(root) {
     files.forEach((f) => transfer.items.add(f));
     fileInput.files = transfer.files;
 
-    promptEl.style.display = 'none';
-    fileEl.style.display = 'flex';
-    const heading = files.length === 1 ? '1 file selected' : `${files.length} files selected`;
-    filelistEl.innerHTML = `<div style="margin-bottom:6px;font-weight:600">${heading}</div>`
-      + files.map((f) => `<div>${escapeHtml(f.name)} <span class="text-dim">(${formatSize(f.size)})</span></div>`).join('');
+    promptEl.hidden = true;
+    fileEl.hidden = false;
+    const heading = files.length === 1 ? '1 file' : `${files.length} files`;
+    filelistEl.innerHTML = `<div style="margin-bottom:4px;font-weight:600">${heading}</div>`
+      + files.map((f) => `<div>${escapeHtml(f.name)} <span class="text-faint">${formatSize(f.size)}</span></div>`).join('');
 
-    nameField.style.display = files.length === 1 ? 'block' : 'none';
-    muteField.style.display = files.some((f) => f.type.startsWith('video/')) ? 'block' : 'none';
+    nameField.hidden = files.length !== 1;
   }
 
   dropzone.addEventListener('click', (e) => {
@@ -264,26 +412,26 @@ function openUploadModal(root) {
     selectFiles(e.dataTransfer.files);
   });
 
-  overlay.querySelector('#dropzone-clear').addEventListener('click', (e) => {
+  modal.querySelector('#dropzone-clear').addEventListener('click', (e) => {
     e.stopPropagation();
     fileInput.value = '';
-    promptEl.style.display = 'block';
-    fileEl.style.display = 'none';
-    nameField.style.display = 'block';
+    promptEl.hidden = false;
+    fileEl.hidden = true;
+    nameField.hidden = false;
   });
 
-  overlay.querySelector('#upload-form').addEventListener('submit', (e) => {
+  modal.querySelector('#upload-form').addEventListener('submit', (e) => {
     e.preventDefault();
     errorBox.innerHTML = '';
     if (!fileInput.files.length) {
-      errorBox.innerHTML = '<div class="error-banner">Choose at least one file first</div>';
+      errorBox.innerHTML = errorBanner('Choose at least one file first');
       return;
     }
 
     const formData = new FormData(e.target);
     const fileCount = fileInput.files.length;
     submitBtn.disabled = true;
-    progressField.style.display = 'block';
+    progressField.hidden = false;
     progressFill.style.width = '0%';
     progressLabel.textContent = `Uploading ${fileCount} file${fileCount > 1 ? 's' : ''}…`;
 
@@ -303,109 +451,95 @@ function openUploadModal(root) {
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { }
       if (xhr.status >= 200 && xhr.status < 300) {
-        progressFill.style.width = '100%';
-        progressLabel.textContent = 'Done';
-        overlay.remove();
-        renderContent(document.getElementById('main'));
+        close();
+        onDone();
       } else {
         submitBtn.disabled = false;
-        progressField.style.display = 'none';
-        errorBox.innerHTML = `<div class="error-banner">${data.error || `Upload failed (${xhr.status})`}</div>`;
+        progressField.hidden = true;
+        errorBox.innerHTML = errorBanner(data.error || `Upload failed (${xhr.status})`);
       }
     });
 
     xhr.addEventListener('error', () => {
       submitBtn.disabled = false;
-      progressField.style.display = 'none';
-      errorBox.innerHTML = '<div class="error-banner">Network error during upload</div>';
+      progressField.hidden = true;
+      errorBox.innerHTML = errorBanner('Network error during upload');
     });
 
     xhr.send(formData);
   });
 }
 
-function openUrlModal(root) {
-  const overlay = modal(root, `
-    <h2 class="mt-0">Add website / URL</h2>
-    <div id="modal-error"></div>
-    <form id="url-form">
-      <div class="field">
-        <label>Type</label>
-        <select name="type" id="type-select">
-          <option value="website">Website</option>
-          <option value="video">Video (remote URL)</option>
-          <option value="image">Image (remote URL)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Name</label>
-        <input name="name" required />
-      </div>
-      <div class="field">
-        <label>URL</label>
-        <input name="url" type="url" required placeholder="https://" />
-      </div>
-      <div class="field" id="mute-field" style="display:none">
-        <label><input type="checkbox" name="muted" style="width:auto" /> Mute audio</label>
-      </div>
-      <div class="modal-actions">
-        <button type="button" class="secondary" id="cancel">Cancel</button>
-        <button type="submit">Add</button>
-      </div>
-    </form>
-  `);
-  overlay.querySelector('#cancel').addEventListener('click', () => overlay.remove());
+function openUrlModal(onDone) {
+  const { modal, close } = openModal({
+    title: 'Add URL',
+    content: `
+      <div data-error></div>
+      <form id="url-form" autocomplete="off">
+        <div class="field">
+          <label for="url-type">Type</label>
+          <select name="type" id="url-type">
+            <option value="website">Website</option>
+            <option value="video">Video</option>
+            <option value="image">Image</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="url-name">Name</label>
+          <input id="url-name" name="name" required autofocus />
+        </div>
+        <div class="field">
+          <label for="url-value">URL</label>
+          <input id="url-value" name="url" type="url" required placeholder="https://" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="secondary" data-close>Cancel</button>
+          <button type="submit">Add</button>
+        </div>
+      </form>
+    `,
+  });
 
-  const muteField = overlay.querySelector('#mute-field');
-  const typeSelect = overlay.querySelector('#type-select');
-  const syncMuteField = () => { muteField.style.display = typeSelect.value === 'video' ? 'block' : 'none'; };
-  typeSelect.addEventListener('change', syncMuteField);
-  syncMuteField();
-
-  overlay.querySelector('#url-form').addEventListener('submit', async (e) => {
+  modal.querySelector('#url-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.target));
-    data.muted = data.muted === 'on';
     try {
       await api.post('/content/url', data);
-      overlay.remove();
-      renderContent(document.getElementById('main'));
+      close();
+      onDone();
     } catch (err) {
-      overlay.querySelector('#modal-error').innerHTML = `<div class="error-banner">${err.message}</div>`;
+      modal.querySelector('[data-error]').innerHTML = errorBanner(err.message);
     }
   });
 }
 
-function openEditModal(root, item) {
-  const overlay = modal(root, `
-    <h2 class="mt-0">Edit ${escapeHtml(item.name)}</h2>
-    <div id="modal-error"></div>
-    <form id="edit-form">
-      <div class="field">
-        <label>Name</label>
-        <input name="name" value="${escapeHtml(item.name)}" required />
-      </div>
-      ${item.type === 'video' ? `
-      <div class="field">
-        <label><input type="checkbox" name="muted" style="width:auto" ${item.muted ? 'checked' : ''} /> Mute audio</label>
-      </div>` : ''}
-      <div class="modal-actions">
-        <button type="button" class="secondary" id="cancel">Cancel</button>
-        <button type="submit">Save</button>
-      </div>
-    </form>
-  `);
-  overlay.querySelector('#cancel').addEventListener('click', () => overlay.remove());
-  overlay.querySelector('#edit-form').addEventListener('submit', async (e) => {
+function openEditModal(item, onDone) {
+  if (!item) return;
+  const { modal, close } = openModal({
+    title: 'Edit',
+    content: `
+      <div data-error></div>
+      <form id="edit-form" autocomplete="off">
+        <div class="field">
+          <label for="edit-name">Name</label>
+          <input id="edit-name" name="name" value="${escapeHtml(item.name)}" required autofocus />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="secondary" data-close>Cancel</button>
+          <button type="submit">Save</button>
+        </div>
+      </form>
+    `,
+  });
+  modal.querySelector('#edit-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.target));
-    data.muted = data.muted === 'on';
     try {
       await api.patch(`/content/${item.id}`, data);
-      overlay.remove();
-      renderContent(document.getElementById('main'));
+      close();
+      onDone();
     } catch (err) {
-      overlay.querySelector('#modal-error').innerHTML = `<div class="error-banner">${err.message}</div>`;
+      modal.querySelector('[data-error]').innerHTML = errorBanner(err.message);
     }
   });
 }

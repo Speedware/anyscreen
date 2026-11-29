@@ -1,54 +1,91 @@
 import { api } from '../api.js';
-import { navigate } from '../app.js';
+import { navigate, refreshPage } from '../app.js';
 import { escapeHtml } from '../utils.js';
+import { icon, typeIcon } from '../icons.js';
+import { makeSortable } from '../sortable.js';
+import { confirmDialog, promptDialog, toast, emptyState } from '../ui.js';
+import { playOptionsHtml } from '../playOptions.js';
 
 export async function renderPlaylists(root, playlistId) {
   const isAdmin = api.getUser()?.role === 'admin';
   if (playlistId) return renderEditor(root, playlistId, isAdmin);
 
   const { playlists } = await api.get('/playlists');
+  if (!root.isConnected) return;
   root.innerHTML = `
     <div class="page-header">
-      <h1 class="mt-0">Playlists</h1>
-      ${isAdmin ? '<button id="create-playlist">Create playlist</button>' : ''}
+      <div class="page-title"><h1>Playlists</h1></div>
+      ${isAdmin ? `<div class="page-actions"><button type="button" id="create-playlist">${icon('plus', 18)}<span class="btn-label">Create playlist</span></button></div>` : ''}
     </div>
-    <div class="card">
-      ${playlists.length === 0 ? '<div class="empty-state">No playlists yet.</div>' : `
-      <table>
-        <thead><tr><th>Name</th><th>Items</th><th></th></tr></thead>
-        <tbody>
-          ${playlists.map((p) => `
-            <tr class="clickable-row" data-playlist-row="${p.id}">
-              <td>${escapeHtml(p.name)}</td>
-              <td>${p.items.length}</td>
-              <td style="text-align:right;white-space:nowrap">${isAdmin ? `<button class="danger" data-delete="${p.id}">Delete</button>` : ''}</td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>`}
-    </div>
+    ${playlists.length === 0 ? `<div class="card">${emptyState('playlist', 'No playlists')}</div>` : `
+    <div class="card flush">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th class="num">Items</th>${isAdmin ? '<th></th>' : ''}</tr></thead>
+          <tbody>
+            ${playlists.map((p) => `
+              <tr class="clickable-row" data-playlist-row="${p.id}">
+                <td><div class="cell-main"><span class="type-icon">${icon('playlist', 16)}</span><a class="name row-link" href="#/playlists/${encodeURIComponent(p.id)}">${escapeHtml(p.name)}</a></div></td>
+                <td class="num text-dim">${p.items.length}</td>
+                ${isAdmin ? `<td class="actions-cell"><div class="row-actions">
+                  <button type="button" class="icon-btn sm danger-icon" data-delete="${p.id}" title="Delete" aria-label="Delete ${escapeHtml(p.name)}">${icon('trash', 16)}</button>
+                </div></td>` : ''}
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>`}
   `;
 
   document.getElementById('create-playlist')?.addEventListener('click', async () => {
-    const name = prompt('Playlist name');
+    const name = await promptDialog({ title: 'Create playlist' });
     if (!name) return;
-    const { playlist } = await api.post('/playlists', { name });
-    navigate(`/playlists/${playlist.id}`);
+    try {
+      const { playlist } = await api.post('/playlists', { name });
+      navigate(`/playlists/${playlist.id}`);
+    } catch (err) {
+      toast(err.message);
+    }
   });
 
   root.querySelectorAll('[data-playlist-row]').forEach((row) =>
     row.addEventListener('click', (e) => {
-      if (e.target.closest('[data-delete]')) return;
+      if (e.target.closest('a, button')) return;
       navigate(`/playlists/${row.dataset.playlistRow}`);
     }));
 
   root.querySelectorAll('[data-delete]').forEach((btn) =>
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!confirm('Delete this playlist? Any schedules using it will also be removed.')) return;
-      await api.del(`/playlists/${btn.dataset.delete}`);
-      renderPlaylists(root);
+      const name = btn.closest('tr').querySelector('.name').textContent;
+      if (!await confirmDialog({ title: 'Delete playlist?', message: name })) return;
+      try {
+        await api.del(`/playlists/${btn.dataset.delete}`);
+        renderPlaylists(root);
+      } catch (err) {
+        toast(err.message);
+      }
     }));
+}
+
+const defaultDuration = (type) => (type === 'website' ? 30 : 10);
+
+function itemHtml(item, isAdmin) {
+  const disabled = isAdmin ? '' : 'disabled';
+  return `
+    <li class="pl-item" data-id="${escapeHtml(item.contentId)}" data-label="${escapeHtml(item.name)}">
+      ${typeIcon(item.type, 16)}
+      <span class="pl-name">${escapeHtml(item.name)}</span>
+      ${item.type === 'video'
+        ? '<span class="pl-meta">Full length</span>'
+        : `<label class="pl-duration"><input type="number" min="1" data-duration value="${item.durationOverride}" aria-label="Duration of ${escapeHtml(item.name)}, seconds" ${disabled} /><span>sec</span></label>`}
+      ${isAdmin ? `
+        <button type="button" class="icon-btn sm danger-icon" data-remove title="Remove" aria-label="Remove ${escapeHtml(item.name)}">${icon('trash', 16)}</button>
+        <button type="button" class="drag-handle" title="Drag to reorder" aria-label="Reorder ${escapeHtml(item.name)}">${icon('grip', 18)}</button>
+      ` : ''}
+    </li>
+  `;
 }
 
 async function renderEditor(root, playlistId, isAdmin) {
@@ -56,116 +93,123 @@ async function renderEditor(root, playlistId, isAdmin) {
     api.get(`/playlists/${playlistId}`),
     api.get('/content'),
   ]);
+  if (!root.isConnected) return;
 
-  const availableContent = content.filter((c) => !playlist.items.some((i) => i.contentId === c.id));
+  let items = playlist.items.map((item) => ({
+    contentId: item.contentId,
+    name: item.name,
+    type: item.type,
+    durationOverride: item.type === 'video' ? null : item.durationSeconds ?? defaultDuration(item.type),
+  }));
 
   root.innerHTML = `
     <div class="page-header">
-      <h1 class="mt-0">${escapeHtml(playlist.name)}</h1>
-      <a href="#/playlists" class="nav-back" style="align-self:center">Back</a>
+      <div class="page-title">
+        <a href="#/playlists" class="back-btn" aria-label="Back to playlists" title="Back">${icon('chevronLeft', 20)}</a>
+        <h1>${escapeHtml(playlist.name)}</h1>
+      </div>
     </div>
 
     <div class="card">
-      <label class="flex-row" style="cursor:pointer;margin-bottom:0">
-        <input type="checkbox" id="mute-audio-toggle" style="width:auto" ${playlist.muteAudio ? 'checked' : ''} ${isAdmin ? '' : 'disabled'} />
-        <span>Mute audio for all videos in this playlist</span>
-      </label>
-    </div>
-
-    <div class="card">
-      <h2 class="mt-0">Items — plays in this order, on a loop</h2>
-      <p class="text-dim">Videos always play in full; set how long each image or website shows before moving on.</p>
-      ${playlist.items.length === 0 ? '<div class="empty-state">No items yet. Add content below.</div>' : `
-      <ul class="playlist-items" id="items-list">
-        ${playlist.items.map((item, index) => `
-          <li data-item-id="${item.itemId}" data-content-id="${item.contentId}">
-            <span class="item-type">${item.type}</span>
-            <span class="item-name">${escapeHtml(item.name)}</span>
-            ${item.type === 'video'
-              ? '<span class="text-dim">full length</span>'
-              : `<input type="number" min="1" data-duration value="${item.durationSeconds ?? (item.type === 'website' ? 30 : 10)}" style="width:70px" ${isAdmin ? '' : 'disabled'} /><span class="text-dim">sec</span>`}
-            ${isAdmin ? `
-            <button class="secondary" data-move="up" ${index === 0 ? 'disabled' : ''}>&uarr;</button>
-            <button class="secondary" data-move="down" ${index === playlist.items.length - 1 ? 'disabled' : ''}>&darr;</button>
-            <button class="danger" data-remove>Remove</button>
-            ` : ''}
-          </li>
-        `).join('')}
-      </ul>`}
+      <div class="card-head"><h2>Items<span class="count" id="items-count">${items.length}</span></h2></div>
+      <div id="items-empty"></div>
+      <ul class="pl-list" id="items-list">${items.map((item) => itemHtml(item, isAdmin)).join('')}</ul>
     </div>
 
     ${isAdmin ? `
     <div class="card">
-      <h2 class="mt-0">Add content</h2>
-      ${availableContent.length === 0 ? '<div class="empty-state">All content items are already in this playlist.</div>' : `
-      <div class="flex-row">
-        <select id="content-picker" style="flex:1">
-          ${availableContent.map((c) => `<option value="${c.id}">${escapeHtml(c.name)} (${c.type})</option>`).join('')}
-        </select>
-        <button id="add-item">Add to playlist</button>
-      </div>`}
+      <div class="card-head"><h2>Add content</h2></div>
+      <div id="add-content"></div>
     </div>` : ''}
   `;
 
-  document.getElementById('mute-audio-toggle')?.addEventListener('change', async (e) => {
-    await api.patch(`/playlists/${playlistId}`, { muteAudio: e.target.checked });
-    renderEditor(root, playlistId, isAdmin);
+  const list = root.querySelector('#items-list');
+  const addContent = root.querySelector('#add-content');
+  let queued = null;
+  let saving = false;
+
+  const syncCount = () => {
+    root.querySelector('#items-count').textContent = items.length;
+    root.querySelector('#items-empty').innerHTML = items.length === 0 ? emptyState('playlist', 'No items') : '';
+  };
+
+  const renderPicker = () => {
+    if (!addContent) return;
+    const available = content.filter((c) => !items.some((i) => i.contentId === c.id));
+    const previous = addContent.querySelector('select')?.value;
+    addContent.innerHTML = available.length === 0 ? '<div class="text-faint">Nothing to add</div>' : `
+      <div class="add-row">
+        <select id="content-picker" aria-label="Content">${playOptionsHtml([], available, previous ?? '')}</select>
+        <button type="button" id="add-item">${icon('plus', 18)}<span class="btn-label">Add</span></button>
+      </div>`;
+  };
+
+  const save = async () => {
+    queued = items.map(({ contentId, durationOverride }) => ({ contentId, durationOverride }));
+    if (saving) return;
+    saving = true;
+    while (queued) {
+      const body = queued;
+      queued = null;
+      try {
+        await api.put(`/playlists/${playlistId}/items`, { items: body });
+      } catch (err) {
+        if (queued || !root.isConnected) continue;
+        toast(err.message);
+        refreshPage();
+      }
+    }
+    saving = false;
+  };
+
+  syncCount();
+  renderPicker();
+
+  const sortable = isAdmin ? makeSortable(list, {
+    items: '.pl-item',
+    handle: '.drag-handle',
+    axis: 'y',
+    onSort: (ids) => {
+      items = ids.map((id) => items.find((i) => i.contentId === id)).filter(Boolean);
+      save();
+    },
+  }) : null;
+
+  list.addEventListener('change', (e) => {
+    if (!e.target.matches('[data-duration]')) return;
+    const item = items.find((i) => i.contentId === e.target.closest('.pl-item').dataset.id);
+    const seconds = Math.round(Number(e.target.value));
+    item.durationOverride = seconds >= 1 ? seconds : defaultDuration(item.type);
+    e.target.value = item.durationOverride;
+    save();
   });
 
-  async function saveItems(items) {
-    const { playlist: updated } = await api.put(`/playlists/${playlistId}/items`, { items });
-    return updated;
-  }
-
-  function currentItemsState() {
-    return [...document.querySelectorAll('#items-list li')].map((li) => {
-      const durationInput = li.querySelector('input[data-duration]');
-      return {
-        contentId: li.dataset.contentId,
-        durationOverride: durationInput ? Number(durationInput.value) || null : null,
-      };
-    });
-  }
-
-  document.getElementById('add-item')?.addEventListener('click', async () => {
-    const picker = document.getElementById('content-picker');
-    if (!picker.value) return;
-    const selected = availableContent.find((c) => c.id === picker.value);
-    const items = document.getElementById('items-list') ? currentItemsState() : [];
-    items.push({
-      contentId: picker.value,
-      durationOverride: selected?.type === 'video' ? null : selected?.type === 'website' ? 30 : 10,
-    });
-    await saveItems(items);
-    renderEditor(root, playlistId, isAdmin);
+  list.addEventListener('click', (e) => {
+    const remove = e.target.closest('[data-remove]');
+    if (!remove) return;
+    const li = remove.closest('.pl-item');
+    items = items.filter((i) => i.contentId !== li.dataset.id);
+    sortable.animate(() => li.remove());
+    syncCount();
+    renderPicker();
+    save();
   });
 
-  root.querySelectorAll('[data-duration]').forEach((input) => {
-    input.addEventListener('change', async () => {
-      await saveItems(currentItemsState());
-      renderEditor(root, playlistId, isAdmin);
-    });
-  });
-
-  root.querySelectorAll('[data-move]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const li = btn.closest('li');
-      const items = currentItemsState();
-      const index = items.findIndex((i) => i.contentId === li.dataset.contentId);
-      const swapWith = btn.dataset.move === 'up' ? index - 1 : index + 1;
-      if (swapWith < 0 || swapWith >= items.length) return;
-      [items[index], items[swapWith]] = [items[swapWith], items[index]];
-      await saveItems(items);
-      renderEditor(root, playlistId, isAdmin);
-    });
-  });
-
-  root.querySelectorAll('[data-remove]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const li = btn.closest('li');
-      const items = currentItemsState().filter((i) => i.contentId !== li.dataset.contentId);
-      await saveItems(items);
-      renderEditor(root, playlistId, isAdmin);
-    });
+  addContent?.addEventListener('click', (e) => {
+    if (!e.target.closest('#add-item')) return;
+    const [, contentId] = (addContent.querySelector('#content-picker').value || '').split(':');
+    const selected = content.find((c) => c.id === contentId);
+    if (!selected || items.some((i) => i.contentId === contentId)) return;
+    const item = {
+      contentId,
+      name: selected.name,
+      type: selected.type,
+      durationOverride: selected.type === 'video' ? null : defaultDuration(selected.type),
+    };
+    items.push(item);
+    list.insertAdjacentHTML('beforeend', itemHtml(item, isAdmin));
+    syncCount();
+    renderPicker();
+    save();
   });
 }

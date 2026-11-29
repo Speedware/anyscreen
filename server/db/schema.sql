@@ -16,7 +16,6 @@ CREATE TABLE IF NOT EXISTS content (
   muted INTEGER NOT NULL DEFAULT 0,
   thumbnail_path TEXT,
   processing_status TEXT NOT NULL DEFAULT 'ready' CHECK (processing_status IN ('processing', 'ready')),
-  optimized INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -38,6 +37,12 @@ CREATE TABLE IF NOT EXISTS playlist_items (
 
 CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist ON playlist_items(playlist_id, position);
 
+CREATE TABLE IF NOT EXISTS device_groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -56,9 +61,12 @@ CREATE TABLE IF NOT EXISTS devices (
   current_item_type TEXT,
   is_playing INTEGER NOT NULL DEFAULT 1,
   autoscale INTEGER NOT NULL DEFAULT 1,
+  mute_audio INTEGER NOT NULL DEFAULT 1,
   telemetry_json TEXT,
   ip_address TEXT,
   position INTEGER NOT NULL DEFAULT 0,
+  group_id TEXT REFERENCES device_groups(id) ON DELETE SET NULL,
+  use_schedule INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -72,6 +80,8 @@ CREATE TABLE IF NOT EXISTS schedules (
   days_of_week TEXT NOT NULL,
   start_time TEXT NOT NULL,
   end_time TEXT NOT NULL,
+  start_date TEXT,
+  end_date TEXT,
   timezone TEXT NOT NULL DEFAULT 'UTC',
   priority INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -88,10 +98,10 @@ CREATE TABLE IF NOT EXISTS schedule_devices (
 
 CREATE INDEX IF NOT EXISTS idx_schedule_devices_device ON schedule_devices(device_id);
 
--- Single-row app-wide config (id is always 1) — currently just the default timezone suggested
--- when creating a new schedule.
-CREATE TABLE IF NOT EXISTS settings (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  default_timezone TEXT NOT NULL DEFAULT 'Europe/Moscow',
-  video_optimization_enabled INTEGER NOT NULL DEFAULT 1
+CREATE TABLE IF NOT EXISTS schedule_groups (
+  schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES device_groups(id) ON DELETE CASCADE,
+  PRIMARY KEY (schedule_id, group_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_schedule_groups_group ON schedule_groups(group_id);

@@ -1,4 +1,5 @@
 import { api } from '../api.js';
+import { errorBanner } from '../ui.js';
 
 export async function renderLogin(root, onSuccess) {
   const { setupNeeded } = await api.get('/auth/setup-needed');
@@ -6,19 +7,22 @@ export async function renderLogin(root, onSuccess) {
   root.innerHTML = `
     <div class="auth-screen">
       <div class="auth-box card">
-        <div class="brand"><img class="brand-logo" src="/logo.svg" alt="" /><div>Any<span>screen</span></div></div>
+        <div class="auth-brand">
+          <img class="brand-logo" src="/logo.svg" alt="" />
+          <h1>Anyscreen</h1>
+          ${setupNeeded ? '<p>Create the first admin account</p>' : ''}
+        </div>
         <div id="error"></div>
         <form id="auth-form">
-          ${setupNeeded ? '<p class="text-dim">Create the first admin account to get started.</p>' : ''}
           <div class="field">
-            <label>Email</label>
-            <input type="email" name="email" required autofocus />
+            <label for="auth-email">Email</label>
+            <input id="auth-email" type="email" name="email" required autofocus autocomplete="username" />
           </div>
           <div class="field">
-            <label>Password</label>
-            <input type="password" name="password" required minlength="8" />
+            <label for="auth-password">Password</label>
+            <input id="auth-password" type="password" name="password" required minlength="8" autocomplete="${setupNeeded ? 'new-password' : 'current-password'}" />
           </div>
-          <button type="submit" style="width:100%">${setupNeeded ? 'Create admin account' : 'Sign in'}</button>
+          <button type="submit">${setupNeeded ? 'Create account' : 'Sign in'}</button>
         </form>
       </div>
     </div>
@@ -37,7 +41,7 @@ export async function renderLogin(root, onSuccess) {
       api.setUser(result.user);
       onSuccess();
     } catch (err) {
-      errorBox.innerHTML = `<div class="error-banner">${err.message}</div>`;
+      errorBox.innerHTML = errorBanner(err.message);
     }
   });
 }

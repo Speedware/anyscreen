@@ -3,6 +3,8 @@
   const CACHE_KEY = 'anyscreen_last_playlist';
   const HEARTBEAT_MS = 5000;
   const PREVIEW_MS = 5000;
+  const PREVIEW_AFTER_CHANGE_MS = 500;
+  const PREVIEW_MAX_SIDE = 320;
   const VIDEO_STALL_GRACE_MS = 15000;
 
   const stage = document.getElementById('stage');
@@ -20,17 +22,21 @@
   let creds = JSON.parse(localStorage.getItem(CREDS_KEY) || 'null');
   let socket = null;
   let playlist = null;
+  let useSchedule = false;
   let currentIndex = 0;
   let advanceTimer = null;
   let lastItem = null;
   let lastVideoTime = null;
   let heartbeatTimer = null;
   let previewTimer = null;
+  let previewSoonTimer = null;
   let previewCanvas = null;
+  let lastPreviewKey = null;
   let pairingCountdownTimer = null;
   let pairingExpiresAt = null;
   let sweepTimer = null;
   let activeSlot = null;
+  let slotBuild = 0;
 
   function startSweep(boxes) {
     stopSweep();
@@ -153,7 +159,10 @@
     target.classList.add('active');
     previous.classList.remove('active');
     activeSlot = target === slotA ? 'a' : 'b';
+    schedulePreviewCapture(target.querySelector('.idle') ? 0 : PREVIEW_AFTER_CHANGE_MS);
+    const previousBuild = previous.dataset.build;
     setTimeout(() => {
+      if (previous.dataset.build !== previousBuild) return;
       stopVideosIn(previous);
       previous.innerHTML = '';
     }, 450);
@@ -164,12 +173,13 @@
     const target = nextSlotEl();
     stopVideosIn(target);
     target.innerHTML = '';
+    target.dataset.build = String(++slotBuild);
 
     if (!playlist || !playlist.items || playlist.items.length === 0) {
       lastItem = null;
       const idle = document.createElement('div');
       idle.className = 'idle';
-      idle.textContent = 'Waiting for content';
+      idle.textContent = useSchedule ? 'No scheduled automation is set up for this period' : 'Waiting for content';
       target.appendChild(idle);
       activateSlot(target);
       sendHeartbeat();
@@ -251,12 +261,14 @@
       if (!res.ok) throw new Error('playlist fetch failed');
       const data = await res.json();
       playlist = data.playlist;
+      useSchedule = !!data.useSchedule;
       applyRotation(data.rotation);
       applyAutoscale(data.autoscale);
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ playlist, rotation: data.rotation, autoscale: data.autoscale }));
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ playlist, useSchedule, rotation: data.rotation, autoscale: data.autoscale }));
     } catch (err) {
       const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
       playlist = cached ? cached.playlist : null;
+      useSchedule = !!cached?.useSchedule;
       applyRotation(cached ? cached.rotation : 0);
       applyAutoscale(cached ? cached.autoscale : true);
     }
@@ -301,49 +313,88 @@
     heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_MS);
   }
 
-  function drawToCanvas(el) {
+  function previewFrameSize() {
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    if (!width || !height) return null;
+    const scale = PREVIEW_MAX_SIDE / Math.max(width, height);
+    return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+  }
+
+  function drawPreview(el, mediaWidth, mediaHeight) {
+    const frame = previewFrameSize();
+    if (!frame) return null;
     if (!previewCanvas) previewCanvas = document.createElement('canvas');
-    previewCanvas.width = 320;
-    previewCanvas.height = 180;
-    previewCanvas.getContext('2d').drawImage(el, 0, 0, previewCanvas.width, previewCanvas.height);
-    return previewCanvas.toDataURL('image/jpeg', 0.5);
+    previewCanvas.width = frame.width;
+    previewCanvas.height = frame.height;
+    const ctx = previewCanvas.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, frame.width, frame.height);
+    if (mediaWidth > 0 && mediaHeight > 0) {
+      const fit = getComputedStyle(el).objectFit === 'cover' ? Math.max : Math.min;
+      const scale = fit(frame.width / mediaWidth, frame.height / mediaHeight);
+      const drawWidth = mediaWidth * scale;
+      const drawHeight = mediaHeight * scale;
+      ctx.drawImage(el, (frame.width - drawWidth) / 2, (frame.height - drawHeight) / 2, drawWidth, drawHeight);
+    }
+    return { url: previewCanvas.toDataURL('image/jpeg', 0.5), width: frame.width, height: frame.height };
+  }
+
+  function mediaPreview(el, mediaWidth, mediaHeight) {
+    try {
+      return drawPreview(el, mediaWidth, mediaHeight);
+    } catch (err) {
+      previewCanvas = null;
+      const src = el.tagName === 'IMG' ? el.currentSrc || el.src : '';
+      return /^https?:/i.test(src) && mediaWidth > 0 && mediaHeight > 0
+        ? { url: src, width: mediaWidth, height: mediaHeight }
+        : { none: true };
+    }
+  }
+
+  function hostnameOf(url) {
+    try {
+      return new URL(url).hostname || url;
+    } catch {
+      return url;
+    }
+  }
+
+  function sendPreview(payload) {
+    if (!payload) return;
+    const key = JSON.stringify(payload);
+    if (key === lastPreviewKey) return;
+    lastPreviewKey = key;
+    socket.emit('preview', payload);
   }
 
   function capturePreview() {
-    if (!socket || !socket.connected || !lastItem) return;
+    if (!socket || !socket.connected) return;
+    const el = activeSlotEl()?.firstElementChild;
+    if (!el) return;
 
-    if (lastItem.type === 'image') {
-      const imgEl = activeSlotEl()?.querySelector('img');
-      if (!imgEl || !imgEl.complete || imgEl.naturalWidth === 0) return;
-      try {
-        socket.emit('preview', { url: drawToCanvas(imgEl) });
-      } catch (err) {
-        socket.emit('preview', { url: imgEl.src });
-      }
-      return;
-    }
-
-    if (lastItem.type === 'video') {
-      const videoEl = activeSlotEl()?.querySelector('video');
-      if (!videoEl || videoEl.readyState < 2) return;
-      try {
-        socket.emit('preview', { url: drawToCanvas(videoEl) });
-      } catch (err) {
-      }
-      return;
-    }
-
-    if (lastItem.type === 'website') {
-      let domain = lastItem.url;
-      try { domain = new URL(lastItem.url).hostname; } catch { }
-      socket.emit('preview', { site: domain });
+    if (el.classList.contains('idle')) {
+      sendPreview({ idle: true, message: el.textContent });
+    } else if (el.tagName === 'IFRAME') {
+      sendPreview({ site: hostnameOf(el.src) });
+    } else if (el.tagName === 'IMG') {
+      if (el.complete) sendPreview(mediaPreview(el, el.naturalWidth, el.naturalHeight));
+    } else if (el.tagName === 'VIDEO') {
+      if (el.readyState >= 2) sendPreview(mediaPreview(el, el.videoWidth, el.videoHeight));
     }
   }
 
   function startPreviewCapture() {
+    clearTimeout(previewSoonTimer);
     clearInterval(previewTimer);
     capturePreview();
     previewTimer = setInterval(capturePreview, PREVIEW_MS);
+  }
+
+  function schedulePreviewCapture(delayMs) {
+    clearInterval(previewTimer);
+    clearTimeout(previewSoonTimer);
+    previewSoonTimer = setTimeout(startPreviewCapture, delayMs);
   }
 
   let pairCheckTimer = null;
@@ -390,6 +441,7 @@
       hidePairing();
       fetchAndPlayPlaylist();
       startHeartbeat();
+      lastPreviewKey = null;
       startPreviewCapture();
     });
 

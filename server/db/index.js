@@ -84,6 +84,9 @@ migrateAddAutoscaleColumn();
 
 function migrateAddDeviceMiscColumns() {
   const columns = db.prepare('PRAGMA table_info(devices)').all().map((c) => c.name);
+  if (!columns.includes('mute_audio')) {
+    db.exec('ALTER TABLE devices ADD COLUMN mute_audio INTEGER NOT NULL DEFAULT 1');
+  }
   if (!columns.includes('current_content_id')) {
     db.exec('ALTER TABLE devices ADD COLUMN current_content_id TEXT REFERENCES content(id) ON DELETE SET NULL');
   }
@@ -139,6 +142,13 @@ function migrateSchedulesContentTarget() {
 }
 migrateSchedulesContentTarget();
 
+function migrateScheduleDates() {
+  const columns = db.prepare('PRAGMA table_info(schedules)').all().map((c) => c.name);
+  if (!columns.includes('start_date')) db.exec('ALTER TABLE schedules ADD COLUMN start_date TEXT');
+  if (!columns.includes('end_date')) db.exec('ALTER TABLE schedules ADD COLUMN end_date TEXT');
+}
+migrateScheduleDates();
+
 function migrateAddDevicePosition() {
   const columns = db.prepare('PRAGMA table_info(devices)').all().map((c) => c.name);
   if (columns.includes('position')) return;
@@ -167,20 +177,22 @@ function migrateAddContentProcessingStatus() {
 }
 migrateAddContentProcessingStatus();
 
-function migrateAddContentOptimizedFlag() {
-  const columns = db.prepare('PRAGMA table_info(content)').all().map((c) => c.name);
-  if (columns.includes('optimized')) return;
-  db.exec('ALTER TABLE content ADD COLUMN optimized INTEGER NOT NULL DEFAULT 0');
+function migrateAddDeviceGroupAndPlayMode() {
+  const columns = db.prepare('PRAGMA table_info(devices)').all().map((c) => c.name);
+  if (!columns.includes('group_id')) {
+    db.exec('ALTER TABLE devices ADD COLUMN group_id TEXT REFERENCES device_groups(id) ON DELETE SET NULL');
+  }
+  if (!columns.includes('use_schedule')) {
+    db.exec('ALTER TABLE devices ADD COLUMN use_schedule INTEGER NOT NULL DEFAULT 0');
+    db.exec(`
+      UPDATE devices SET use_schedule = 1
+      WHERE default_playlist_id IS NULL AND default_content_id IS NULL
+        AND id IN (SELECT device_id FROM schedule_devices)
+    `);
+  }
 }
-migrateAddContentOptimizedFlag();
+migrateAddDeviceGroupAndPlayMode();
 
-function migrateAddVideoOptimizationSetting() {
-  const columns = db.prepare('PRAGMA table_info(settings)').all().map((c) => c.name);
-  if (columns.includes('video_optimization_enabled')) return;
-  db.exec('ALTER TABLE settings ADD COLUMN video_optimization_enabled INTEGER NOT NULL DEFAULT 1');
-}
-migrateAddVideoOptimizationSetting();
-
-db.exec("INSERT OR IGNORE INTO settings (id, default_timezone) VALUES (1, 'Europe/Moscow')");
+db.exec('DROP TABLE IF EXISTS settings');
 
 module.exports = db;

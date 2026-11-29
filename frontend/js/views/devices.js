@@ -1,211 +1,235 @@
 import { api } from '../api.js';
 import { ws } from '../ws.js';
+import { refreshPage } from '../app.js';
 import { escapeHtml } from '../utils.js';
+import { icon } from '../icons.js';
+import { previewInnerHtml } from '../displayPreview.js';
+import { makeSortable } from '../sortable.js';
+import { openModal, toast, emptyState, errorBanner } from '../ui.js';
 
 let allDevices = [];
 let searchQuery = '';
-let statusFilter = 'all';
+
+const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0);
 
 function statusMeta(d) {
   if (d.status !== 'online') return { cls: 'offline', label: 'Offline' };
+  if (d.telemetry?.isForeground === false) return { cls: 'stalled', label: 'Minimized' };
   if (d.isPlaying === false) return { cls: 'stalled', label: 'Stalled' };
-  return { cls: 'online', label: 'Healthy' };
+  return { cls: 'online', label: 'Online' };
 }
 
 function statsHtml(devices) {
   const online = devices.filter((d) => d.status === 'online').length;
   return `
-    <div class="stat-row">
-      <div class="stat-card"><div class="label">Total</div><div class="value">${devices.length}</div></div>
-      <div class="stat-card"><div class="label">Online</div><div class="value online">${online}</div></div>
-      <div class="stat-card"><div class="label">Offline</div><div class="value offline">${devices.length - online}</div></div>
-    </div>
+    <div class="stat-card"><div class="label">Total</div><div class="value">${devices.length}</div></div>
+    <div class="stat-card"><div class="label">Online</div><div class="value">${online}</div></div>
+    <div class="stat-card"><div class="label">Offline</div><div class="value">${devices.length - online}</div></div>
   `;
-}
-
-function previewInnerHtml(preview) {
-  if (preview?.type === 'image') return `<img src="${escapeHtml(preview.url)}" alt="" />`;
-  if (preview?.type === 'site') return '<div class="site-preview"><span class="site-icon">🌐</span></div>';
-  return '<div class="placeholder-brand">Anyscreen</div>';
 }
 
 function cardHtml(d, isAdmin) {
   const meta = statusMeta(d);
   return `
-    <div class="screen-card" data-device-card="${d.id}" ${isAdmin ? 'draggable="true"' : ''}>
-      <a href="#/devices/${d.id}" draggable="false">
-        <div class="screen-preview" data-preview>
-          ${previewInnerHtml(d.preview)}
-          <span class="badge ${meta.cls} status-badge">${meta.label}</span>
-        </div>
-        <div class="screen-info">
-          <div class="name">${escapeHtml(d.name)}</div>
-        </div>
+    <div class="screen-card" data-id="${escapeHtml(d.id)}" data-label="${escapeHtml(d.name)}">
+      <a class="screen-link" href="#/devices/${encodeURIComponent(d.id)}" draggable="false">
+        <div class="screen-preview" data-preview>${previewInnerHtml(d.preview)}</div>
+        <div class="screen-footer"><span class="screen-name" data-name>${escapeHtml(d.name)}</span></div>
       </a>
+      <span class="badge status-badge ${meta.cls}" data-status>${meta.label}</span>
+      ${isAdmin ? `<button type="button" class="drag-handle" aria-label="Reorder ${escapeHtml(d.name)}" title="Drag to reorder">${icon('grip', 18)}</button>` : ''}
     </div>
   `;
 }
 
-function filteredDevices() {
-  return allDevices
-    .filter((d) => {
-      if (statusFilter !== 'all' && d.status !== statusFilter) return false;
-      if (searchQuery && !d.name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
-      return true;
-    })
-    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
-}
-
-function gridHtml(isAdmin) {
-  if (allDevices.length === 0) {
-    return '<div class="empty-state">No displays paired yet. Open the web player or the Android app on a screen, then click "Add Display" and enter the code it shows.</div>';
-  }
-  const filtered = filteredDevices();
-  if (filtered.length === 0) return '<div class="empty-state">No displays match your search.</div>';
-  return `<div class="screen-grid" id="screen-grid">${filtered.map((d) => cardHtml(d, isAdmin)).join('')}</div>`;
-}
-
-function attachDragHandlers(isAdmin) {
-  const grid = document.getElementById('screen-grid');
-  if (!grid || !isAdmin) return;
-  let draggedEl = null;
-
-  grid.querySelectorAll('.screen-card[draggable="true"]').forEach((card) => {
-    card.addEventListener('dragstart', () => {
-      draggedEl = card;
-      card.classList.add('dragging');
-    });
-    card.addEventListener('dragend', () => {
-      card.classList.remove('dragging');
-      draggedEl = null;
-      persistOrder(grid);
-    });
-  });
-
-  grid.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    if (!draggedEl) return;
-    const target = e.target.closest('.screen-card');
-    if (!target || target === draggedEl) return;
-    const rect = target.getBoundingClientRect();
-    const before = e.clientX - rect.left < rect.width / 2;
-    grid.insertBefore(draggedEl, before ? target : target.nextSibling);
-  });
-}
-
-async function persistOrder(grid) {
-  const order = [...grid.querySelectorAll('[data-device-card]')].map((el) => el.dataset.deviceCard);
-  order.forEach((id, index) => {
-    const dev = allDevices.find((d) => d.id === id);
-    if (dev) dev.position = index;
-  });
-  try {
-    await api.put('/devices/reorder', { order });
-  } catch (err) {
-  }
+function matches(d) {
+  if (searchQuery && !d.name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
+  return true;
 }
 
 export async function renderDevices(root) {
   const { devices } = await api.get('/devices');
+  if (!root.isConnected) return;
   allDevices = devices;
   const isAdmin = api.getUser()?.role === 'admin';
+  let pendingRefresh = false;
+  let confirmedOrder = [...allDevices].sort(byPosition).map((d) => d.id);
+  let queuedOrder = null;
+  let saving = false;
+  const ownOrders = [];
 
   root.innerHTML = `
     <div class="page-header">
-      <h1 class="mt-0">Displays</h1>
-      ${isAdmin ? '<button id="add-display">Add Display</button>' : ''}
+      <div class="page-title"><h1>Displays</h1></div>
+      ${isAdmin ? `<div class="page-actions"><button type="button" id="add-display">${icon('plus', 18)}<span class="btn-label">Add display</span></button></div>` : ''}
     </div>
-    <div id="stats">${statsHtml(allDevices)}</div>
+    <div class="stat-row" id="stats">${statsHtml(allDevices)}</div>
     <div class="toolbar">
-      <input type="search" id="search-input" placeholder="Search displays..." value="${escapeHtml(searchQuery)}" />
-      <select id="status-filter">
-        <option value="all">All Status</option>
-        <option value="online" ${statusFilter === 'online' ? 'selected' : ''}>Online</option>
-        <option value="offline" ${statusFilter === 'offline' ? 'selected' : ''}>Offline</option>
-      </select>
+      <input type="search" class="search" id="search-input" placeholder="Search" value="${escapeHtml(searchQuery)}" aria-label="Search displays" />
     </div>
-    <div id="grid-container">${gridHtml(isAdmin)}</div>
+    <div id="grid-empty"></div>
+    <div class="screen-grid" id="screen-grid"></div>
   `;
-  document.getElementById('status-filter').value = statusFilter;
-  attachDragHandlers(isAdmin);
+  const grid = document.getElementById('screen-grid');
+  const empty = document.getElementById('grid-empty');
 
-  function refreshGrid() {
-    document.getElementById('grid-container').innerHTML = gridHtml(isAdmin);
-    attachDragHandlers(isAdmin);
+  const sortable = isAdmin ? makeSortable(grid, {
+    items: '.screen-card',
+    handle: '.drag-handle',
+    onSort: (visibleIds) => persistOrder(visibleIds),
+    onDragEnd: () => { if (pendingRefresh) renderGrid(); },
+  }) : null;
+
+  function renderGrid() {
+    if (sortable?.isDragging()) {
+      pendingRefresh = true;
+      return;
+    }
+    pendingRefresh = false;
+    const visible = allDevices.filter(matches).sort(byPosition);
+    if (!allDevices.length) empty.innerHTML = emptyState('monitor', 'No displays');
+    else if (!visible.length) empty.innerHTML = emptyState('monitor', 'Nothing found');
+    else empty.innerHTML = '';
+    grid.hidden = visible.length === 0;
+    grid.innerHTML = visible.map((d) => cardHtml(d, isAdmin)).join('');
   }
 
-  document.getElementById('search-input').addEventListener('input', (e) => {
-    searchQuery = e.target.value;
-    refreshGrid();
-  });
-  document.getElementById('status-filter').addEventListener('change', (e) => {
-    statusFilter = e.target.value;
-    refreshGrid();
-  });
-
-  ws.on('device:status', (device) => {
-    const idx = allDevices.findIndex((d) => d.id === device.id);
-    if (idx >= 0) allDevices[idx] = { ...allDevices[idx], ...device };
-    else allDevices.push(device);
-    document.getElementById('stats').innerHTML = statsHtml(allDevices);
-    refreshGrid();
-  });
-
-  ws.on('device:reorder', ({ order }) => {
+  function applyPositions(order) {
     order.forEach((id, index) => {
       const dev = allDevices.find((d) => d.id === id);
       if (dev) dev.position = index;
     });
-    refreshGrid();
+  }
+
+  function showOrder() {
+    const visibleIds = allDevices.filter(matches).sort(byPosition).map((d) => d.id);
+    if (!sortable?.applyOrder(visibleIds)) renderGrid();
+  }
+
+  function persistOrder(visibleIds) {
+    const visibleSet = new Set(visibleIds);
+    let next = 0;
+    queuedOrder = [...allDevices].sort(byPosition).map((d) => (visibleSet.has(d.id) ? visibleIds[next++] : d.id));
+    applyPositions(queuedOrder);
+    if (!saving) flushOrder();
+  }
+
+  async function flushOrder() {
+    saving = true;
+    while (queuedOrder) {
+      const order = queuedOrder;
+      const key = order.join(',');
+      queuedOrder = null;
+      ownOrders.push(key);
+      try {
+        await api.put('/devices/reorder', { order });
+        confirmedOrder = order;
+      } catch (err) {
+        ownOrders.splice(ownOrders.indexOf(key), 1);
+        if (queuedOrder || !root.isConnected) continue;
+        toast(err.message);
+        try {
+          const { devices: fresh } = await api.get('/devices');
+          confirmedOrder = fresh.sort(byPosition).map((d) => d.id);
+        } catch { }
+        if (!queuedOrder) {
+          applyPositions(confirmedOrder);
+          showOrder();
+        }
+      }
+    }
+    saving = false;
+  }
+
+  function updateCard(d) {
+    const card = grid.querySelector(`[data-id="${CSS.escape(d.id)}"]`);
+    const shouldShow = matches(d);
+    if (!card || !shouldShow) {
+      if (!!card !== shouldShow) renderGrid();
+      return;
+    }
+    const meta = statusMeta(d);
+    const badge = card.querySelector('[data-status]');
+    badge.className = `badge status-badge ${meta.cls}`;
+    badge.textContent = meta.label;
+    card.dataset.label = d.name;
+    card.querySelector('[data-name]').textContent = d.name;
+    card.querySelector('.drag-handle')?.setAttribute('aria-label', `Reorder ${d.name}`);
+  }
+
+  renderGrid();
+
+  document.getElementById('search-input').addEventListener('input', (e) => {
+    searchQuery = e.target.value;
+    renderGrid();
+  });
+  document.getElementById('add-display')?.addEventListener('click', () => openPairModal());
+
+  ws.on('device:status', (device) => {
+    const idx = allDevices.findIndex((d) => d.id === device.id);
+    let merged;
+    if (idx >= 0) {
+      const { position, ...rest } = device;
+      merged = { ...allDevices[idx], ...rest };
+      allDevices[idx] = merged;
+    } else {
+      merged = device;
+      allDevices.push(device);
+    }
+    document.getElementById('stats').innerHTML = statsHtml(allDevices);
+    updateCard(merged);
+  });
+
+  ws.on('device:reorder', ({ order }) => {
+    const own = ownOrders.indexOf(order.join(','));
+    if (own >= 0) {
+      ownOrders.splice(own, 1);
+      return;
+    }
+    if (saving) return;
+    confirmedOrder = order;
+    applyPositions(order);
+    showOrder();
   });
 
   ws.on('device:preview', ({ deviceId, preview }) => {
-    const idx = allDevices.findIndex((d) => d.id === deviceId);
-    if (idx >= 0) allDevices[idx] = { ...allDevices[idx], preview };
-    const previewEl = document.querySelector(`[data-device-card="${deviceId}"] [data-preview]`);
-    if (!previewEl) return;
-    const badge = previewEl.querySelector('.status-badge');
-    previewEl.innerHTML = `${previewInnerHtml(preview)}${badge ? badge.outerHTML : ''}`;
+    const dev = allDevices.find((d) => d.id === deviceId);
+    if (dev) dev.preview = preview;
+    const previewEl = grid.querySelector(`[data-id="${CSS.escape(deviceId)}"] [data-preview]`);
+    if (previewEl) previewEl.innerHTML = previewInnerHtml(preview);
   });
-
-  document.getElementById('add-display')?.addEventListener('click', () => openPairModal(root));
 }
 
-function openPairModal(root) {
-  const overlay = document.createElement('div');
-  overlay.className = 'modal-overlay';
-  overlay.innerHTML = `
-    <div class="modal">
-      <h2>Add Display</h2>
-      <p class="text-dim">Open <code>/player</code> in a browser on the screen, or launch the Anyscreen Android app, then enter the pairing code it shows.</p>
-      <div id="pair-error"></div>
-      <form id="pair-form">
+function openPairModal() {
+  const { modal, close } = openModal({
+    title: 'Add display',
+    content: `
+      <div data-error></div>
+      <form id="pair-form" autocomplete="off">
         <div class="field">
-          <label>Pairing code</label>
-          <input name="code" required maxlength="6" pattern="\\d{6}" placeholder="123456" autofocus />
+          <label for="pair-code">Pairing code</label>
+          <input id="pair-code" class="code-input" name="code" required maxlength="6" pattern="\\d{6}" inputmode="numeric" placeholder="000000" autofocus />
         </div>
         <div class="field">
-          <label>Display name (optional)</label>
-          <input name="name" placeholder="Leave blank for Display 1, Display 2, ..." />
+          <label for="pair-name">Name</label>
+          <input id="pair-name" name="name" />
         </div>
         <div class="modal-actions">
-          <button type="button" class="secondary" id="cancel-pair">Cancel</button>
+          <button type="button" class="secondary" data-close>Cancel</button>
           <button type="submit">Pair</button>
         </div>
       </form>
-    </div>
-  `;
-  document.body.appendChild(overlay);
-  overlay.querySelector('#cancel-pair').addEventListener('click', () => overlay.remove());
-  overlay.querySelector('#pair-form').addEventListener('submit', async (e) => {
+    `,
+  });
+  modal.querySelector('#pair-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.target));
     try {
       await api.post('/devices/pair', data);
-      overlay.remove();
-      renderDevices(document.getElementById('main'));
+      close();
+      refreshPage();
     } catch (err) {
-      overlay.querySelector('#pair-error').innerHTML = `<div class="error-banner">${err.message}</div>`;
+      modal.querySelector('[data-error]').innerHTML = errorBanner(err.message);
     }
   });
 }

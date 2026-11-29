@@ -9,5 +9,5 @@ module.exports = {
   heartbeatIntervalMs: parseInt(process.env.HEARTBEAT_INTERVAL_MS || '5000', 10),
   heartbeatTimeoutMs: parseInt(process.env.HEARTBEAT_TIMEOUT_MS || '20000', 10),
   schedulerIntervalMs: parseInt(process.env.SCHEDULER_INTERVAL_MS || '5000', 10),
-  defaultTimezone: process.env.DEFAULT_TIMEZONE || 'UTC',
+  timezone: process.env.TIMEZONE || 'Europe/Moscow',
 };

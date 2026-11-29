@@ -28,5 +28,13 @@ const mondayFirstRank = (d) => (d === 0 ? 7 : d);
 export function formatDays(days) {
   if (!days || days.length === 0) return '—';
   if (days.length === 7) return 'Every day';
-  return [...days].sort((a, b) => mondayFirstRank(a) - mondayFirstRank(b)).map((d) => DAY_NAMES[d]).join(', ');
+  const runs = [];
+  for (const day of [...new Set(days)].sort((a, b) => mondayFirstRank(a) - mondayFirstRank(b))) {
+    const run = runs[runs.length - 1];
+    if (run && mondayFirstRank(day) === mondayFirstRank(run[run.length - 1]) + 1) run.push(day);
+    else runs.push([day]);
+  }
+  return runs.map((run) => (run.length >= 3
+    ? `${DAY_NAMES[run[0]]}–${DAY_NAMES[run[run.length - 1]]}`
+    : run.map((d) => DAY_NAMES[d]).join(', '))).join(', ');
 }

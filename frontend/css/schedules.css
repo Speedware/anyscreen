@@ -1,0 +1,121 @@
+.modal.schedule-modal {
+  width: 560px;
+  padding: 18px 20px 20px;
+}
+
+.schedule-modal .modal-header { margin-bottom: 12px; }
+
+#schedule-form {
+  display: grid;
+  gap: 12px;
+}
+
+#schedule-form .field { margin-bottom: 0; }
+#schedule-form [data-error]:empty { display: none; }
+#schedule-form .error-banner { margin: 0; }
+
+.schedule-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.schedule-fieldset > legend { padding: 0; }
+
+.schedule-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.schedule-timing { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.schedule-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.schedule-days .chip-toggle span {
+  flex: 1;
+  justify-content: center;
+  padding: 0;
+}
+
+.target-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: var(--control-h);
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.2;
+  text-align: left;
+  white-space: normal;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.target-field:where(:not(:disabled)):hover { border-color: var(--border-hover); background: var(--surface-2); }
+.target-field:where(:not(:disabled)):active { transform: none; }
+.target-field:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.target-field .target-chips { flex: 1; }
+
+.target-placeholder {
+  flex: 1;
+  min-width: 0;
+  padding-left: 6px;
+  color: var(--text-faint);
+}
+
+.target-action {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--accent-strong);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 0.15s;
+}
+.target-field:hover .target-action { background: var(--accent-soft); }
+
+.schedule-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.schedule-footer .toggle-row { gap: 10px; }
+.schedule-footer .modal-actions { margin: 0 0 0 auto; }
+
+@media (max-width: 720px) {
+  .modal.schedule-modal {
+    width: 100%;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 440px) {
+  .schedule-primary-fields { grid-template-columns: minmax(0, 1fr); }
+  .schedule-timing { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .schedule-period { grid-column: 1 / -1; }
+}
+
+.schedules-table .cell-main .name { white-space: normal; overflow-wrap: anywhere; }
+.schedule-targets-cell { min-width: 200px; }
+.schedule-targets-cell .target-chip:not(.is-more) { max-width: 180px; }

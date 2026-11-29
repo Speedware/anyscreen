@@ -13,7 +13,7 @@ const deviceRoutes = require('./routes/devices');
 const contentRoutes = require('./routes/content');
 const playlistRoutes = require('./routes/playlists');
 const scheduleRoutes = require('./routes/schedules');
-const settingsRoutes = require('./routes/settings');
+const groupRoutes = require('./routes/groups');
 
 const deviceNamespace = require('./ws/deviceNamespace');
 const dashboardNamespace = require('./ws/dashboardNamespace');
@@ -35,7 +35,7 @@ app.use('/api/devices', deviceRoutes);
 app.use('/api/content', contentRoutes);
 app.use('/api/playlists', playlistRoutes);
 app.use('/api/schedules', scheduleRoutes);
-app.use('/api/settings', settingsRoutes);
+app.use('/api/groups', groupRoutes);
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
