@@ -65,10 +65,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private var activeScheduleId: String? = null
     private var remoteDigits = ""
     private var lastDigitAt = 0L
-    private var settingsDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var statusDot: View
     private var statusTick = 0
-    private val openSettingsRunnable = Runnable { showServerSettings() }
+    private val openSettingsRunnable = Runnable { openServerSettings() }
     private val statusRunnable = object : Runnable {
         override fun run() {
             val colors = mutableListOf<Int>()
@@ -154,7 +153,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun capturePreview() {
-        if (socketManager?.isAuthenticated != true || settingsDialog?.isShowing == true) return
+        if (socketManager?.isAuthenticated != true) return
         val item = lastItem ?: return
         when (item.type) {
             "image" -> {
@@ -325,7 +324,6 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (settingsDialog?.isShowing == true) return super.dispatchKeyEvent(event)
         val ok = event.keyCode in setOf(android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_NUMPAD_ENTER)
         if (ok) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -342,49 +340,23 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             remoteDigits = (remoteDigits + event.number).takeLast(4)
             if (remoteDigits == "7839") {
                 remoteDigits = ""
-                showServerSettings()
+                openServerSettings()
             }
             return true
         }
         return super.dispatchKeyEvent(event)
     }
 
-    private fun showServerSettings() {
-        if (settingsDialog?.isShowing == true) return
-        val input = android.widget.EditText(this).apply {
-            setText(prefs.serverUrl.orEmpty().removePrefix("https://").removePrefix("http://"))
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine()
-        }
-        val useHttps = android.widget.CheckBox(this).apply {
-            text = "Secure connection (HTTPS)"
-            isChecked = prefs.serverUrl?.startsWith("https://") != false
-        }
-        val fields = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            val padding = (24 * resources.displayMetrics.density).toInt()
-            setPadding(padding, 0, padding, 0)
-            addView(input)
-            addView(useHttps)
-        }
-        settingsDialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Server address")
-            .setView(fields)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Change server") { _, _ ->
-                val intent = Intent(this, PairingActivity::class.java)
-                    .putExtra("edit_server", true)
-                    .putExtra("server_address", input.text.toString().trim().let {
-                        if (it.startsWith("http://", true) || it.startsWith("https://", true)) it
-                        else "${if (useHttps.isChecked) "https" else "http"}://$it"
-                    })
-                startActivity(intent)
-                finish()
-            }.show()
+    private fun openServerSettings() {
+        val intent = Intent(this, PairingActivity::class.java)
+            .putExtra("edit_server", true)
+            .putExtra("server_address", prefs.serverUrl.orEmpty())
+        startActivity(intent)
+        finish()
     }
 
     @Suppress("DEPRECATION")
-    override fun onBackPressed() { showServerSettings() }
+    override fun onBackPressed() { openServerSettings() }
 
     override fun onPairingCode(code: String) { }
 
@@ -687,7 +659,6 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         mainHandler.removeCallbacks(foregroundCheckRunnable)
         mainHandler.removeCallbacks(statusRunnable)
         mainHandler.removeCallbacks(openSettingsRunnable)
-        settingsDialog?.dismiss()
         if (::contentCache.isInitialized) contentCache.close()
         httpClient.dispatcher.cancelAll()
         socketManager?.disconnect()

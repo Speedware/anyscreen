@@ -49,13 +49,9 @@ class ContentCache(context: Context) {
             if (urls != assignedUrls) {
                 cancelPending()
                 assignedUrls = urls
-                blockedUrls.clear()
-                preferences.edit().putStringSet("assigned_urls", urls)
-                    .putStringSet("blocked_urls", blockedUrls.toSet()).apply()
+                preferences.edit().putStringSet("assigned_urls", urls).apply()
             }
             desiredItems = filtered
-            val names = urls.flatMap { listOf(keyFor(it), "${keyFor(it)}.part", "${keyFor(it)}.validator") }.toSet()
-            dir.listFiles()?.filter { it.name !in names }?.forEach { it.delete() }
             prefetch(filtered)
         }
     }
