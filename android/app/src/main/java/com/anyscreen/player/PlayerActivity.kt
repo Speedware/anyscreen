@@ -228,12 +228,15 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                         clearVideoWatchdog()
                         advance()
                     } else if (state == Player.STATE_READY) {
-                        reveal(binding.videoView)
                         val duration = player.duration
                         if (duration != C.TIME_UNSET && duration > 0) {
                             scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
                         }
                     }
+                }
+
+                override fun onRenderedFirstFrame() {
+                    reveal(binding.videoView)
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -511,7 +514,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         if (previous === newView) return
         newView.visibility = View.VISIBLE
         listOf(binding.videoView, binding.imageView, binding.webView, binding.idleText).forEach { v ->
-            if (v !== newView) v.visibility = View.GONE
+            if (v !== newView) v.visibility = View.INVISIBLE
         }
         if (previous === binding.videoView) exoPlayer?.pause()
         if (previous === binding.webView) binding.webView.loadUrl("about:blank")
@@ -520,6 +523,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     private fun prepareVideo(item: PlaylistItem) {
         val file = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
+        if (binding.videoView.visibility == View.GONE) binding.videoView.visibility = View.INVISIBLE
         val uri = Uri.fromFile(file)
         scheduleVideoWatchdog(FALLBACK_VIDEO_WATCHDOG_MS)
         val player = exoPlayer ?: return
