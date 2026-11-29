@@ -68,13 +68,17 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private val openSettingsRunnable = Runnable { showServerSettings() }
     private val statusRunnable = object : Runnable {
         override fun run() {
-            val online = socketManager?.isAuthenticated == true
-            val downloading = contentCache.isDownloading
-            val colors = mutableListOf(if (online) 0xFF35C072.toInt() else 0xFFE5484D.toInt())
-            if (downloading) colors.add(0xFFE5B83D.toInt())
-            statusDot.background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(colors[statusTick++ % colors.size])
+            val colors = mutableListOf<Int>()
+            if (socketManager?.isAuthenticated != true) colors.add(0xFFE5484D.toInt())
+            if (contentCache.isDownloading) colors.add(0xFFE5B83D.toInt())
+            if (colors.isEmpty()) {
+                statusDot.visibility = View.GONE
+            } else {
+                statusDot.visibility = View.VISIBLE
+                statusDot.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(colors[statusTick++ % colors.size])
+                }
             }
             mainHandler.postDelayed(this, 1500)
         }
@@ -518,11 +522,19 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val file = contentCache.cachedFileOrNull(item.url) ?: run { scheduleAdvance(1000); return }
         val uri = Uri.fromFile(file)
         scheduleVideoWatchdog(FALLBACK_VIDEO_WATCHDOG_MS)
-        exoPlayer?.apply {
-            setMediaItem(MediaItem.fromUri(uri))
-            volume = if (item.muted) 0f else 1f
-            prepare()
-            playWhenReady = true
+        val player = exoPlayer ?: return
+        if (player.currentMediaItem?.localConfiguration?.uri == uri && player.playbackState != Player.STATE_IDLE) {
+            player.volume = if (item.muted) 0f else 1f
+            player.seekTo(0)
+            player.playWhenReady = true
+            reveal(binding.videoView)
+            val duration = player.duration
+            if (duration != C.TIME_UNSET && duration > 0) scheduleVideoWatchdog(duration + VIDEO_STALL_GRACE_MS)
+        } else {
+            player.setMediaItem(MediaItem.fromUri(uri))
+            player.volume = if (item.muted) 0f else 1f
+            player.prepare()
+            player.playWhenReady = true
         }
     }
 
@@ -547,6 +559,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             precision(coil.size.Precision.EXACT)
             scale(if (binding.imageView.scaleType == ImageView.ScaleType.CENTER_CROP) coil.size.Scale.FILL else coil.size.Scale.FIT)
             allowRgb565(false)
+            crossfade(200)
             listener(
                 onSuccess = { _, _ ->
                     reveal(binding.imageView)
