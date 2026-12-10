@@ -8,6 +8,7 @@ const { upload, contentDir, thumbnailDir } = require('../middleware/upload');
 const { notifyAllDevices } = require('../ws/deviceNamespace');
 const { processUpload } = require('../services/videoProcessing');
 const { tick } = require('../services/scheduler');
+const datalens = require('../services/datalens');
 
 const router = express.Router();
 
@@ -21,8 +22,17 @@ function serialize(row) {
     durationSeconds: row.duration_seconds,
     thumbnailUrl: row.thumbnail_path ? `/uploads/thumbnails/${row.thumbnail_path}` : null,
     processingStatus: row.processing_status,
+    datalens: datalens.publicSettings(datalens.readSettings(row)),
     createdAt: row.created_at,
   };
+}
+
+function isWebUrl(value) {
+  try {
+    return ['http:', 'https:'].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
 }
 
 router.get('/', requireAuth, (req, res) => {
@@ -53,12 +63,21 @@ router.post('/upload', requireAuth, requireAdmin, upload.array('files', 15), (re
 
 router.post('/url', requireAuth, requireAdmin, (req, res) => {
   const { name, type, url } = req.body || {};
+  const id = uuidv4();
+  if (req.body?.datalens) {
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    const fresh = datalens.withFreshLink(datalens.normalizeSettings(req.body.datalens));
+    db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds, datalens_json)
+                VALUES (?, ?, 'website', 'url', ?, NULL, ?)`)
+      .run(id, name, fresh.url, JSON.stringify(fresh.settings));
+    return res.status(201).json({ content: serialize(db.prepare('SELECT * FROM content WHERE id = ?').get(id)) });
+  }
   if (!name || !type || !url) return res.status(400).json({ error: 'name, type and url are required' });
   if (!['video', 'image', 'website'].includes(type)) {
     return res.status(400).json({ error: 'type must be video, image, or website' });
   }
+  if (!isWebUrl(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
 
-  const id = uuidv4();
   db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds)
               VALUES (?, ?, ?, 'url', ?, NULL)`)
     .run(id, name, type, url);
@@ -70,10 +89,26 @@ router.patch('/:id', requireAuth, requireAdmin, (req, res) => {
   const row = db.prepare('SELECT * FROM content WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Content not found' });
 
-  const { name, durationSeconds } = req.body || {};
-  db.prepare('UPDATE content SET name = ?, duration_seconds = ? WHERE id = ?').run(
-    name ?? row.name,
+  const { name, durationSeconds, url } = req.body || {};
+  if (name !== undefined && !String(name).trim()) return res.status(400).json({ error: 'name is required' });
+  const current = datalens.readSettings(row);
+  let location = row.location;
+  let datalensJson = row.datalens_json;
+  if (current && (req.body?.datalens || req.body?.refreshLink === true)) {
+    const fresh = datalens.withFreshLink(datalens.normalizeSettings(req.body.datalens ?? {}, current));
+    location = fresh.url;
+    datalensJson = JSON.stringify(fresh.settings);
+  } else if (url !== undefined) {
+    if (row.source !== 'url' || current) return res.status(400).json({ error: 'The link of this item cannot be changed' });
+    if (!isWebUrl(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
+    location = url;
+  }
+
+  db.prepare('UPDATE content SET name = ?, duration_seconds = ?, location = ?, datalens_json = ? WHERE id = ?').run(
+    name !== undefined ? String(name).trim() : row.name,
     durationSeconds !== undefined ? durationSeconds : row.duration_seconds,
+    location,
+    datalensJson,
     row.id
   );
 

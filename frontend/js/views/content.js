@@ -17,7 +17,7 @@ function statusBadgeHtml(c) {
 }
 
 function detailsText(c) {
-  return [typeLabel(c.type), c.durationSeconds ? `${c.durationSeconds}s` : null].filter(Boolean).join(' · ');
+  return [c.datalens ? 'DataLens' : typeLabel(c.type), c.durationSeconds ? `${c.durationSeconds}s` : null].filter(Boolean).join(' · ');
 }
 
 function formatClock(seconds) {
@@ -47,7 +47,8 @@ function rowHtml(c, isAdmin) {
 }
 
 function metaHtml(item, media) {
-  const parts = [typeLabel(item.type)];
+  const parts = [item.datalens ? 'DataLens' : typeLabel(item.type)];
+  if (item.datalens) parts.push(`link refreshes every ${item.datalens.refreshHours} h`);
   if (media.width && media.height) parts.push(`${media.width} × ${media.height}`);
   if (media.duration) parts.push(formatClock(media.duration));
   else if (item.durationSeconds) parts.push(`${item.durationSeconds}s`);
@@ -470,6 +471,58 @@ function openUploadModal(onDone) {
   });
 }
 
+const REFRESH_HOURS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+function datalensFieldsHtml(settings, editing) {
+  const kind = settings?.kind ?? 'dash';
+  const hours = settings?.refreshHours ?? 8;
+  return `
+    <div class="field-row">
+      <div class="field">
+        <label for="dl-kind">Object</label>
+        <select id="dl-kind" name="dlKind">
+          <option value="dash" ${kind === 'dash' ? 'selected' : ''}>Dashboard</option>
+          <option value="chart" ${kind === 'chart' ? 'selected' : ''}>Chart</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="dl-refresh">Refresh link every</label>
+        <select id="dl-refresh" name="dlRefresh">
+          ${REFRESH_HOURS.map((h) => `<option value="${h}" ${h === hours ? 'selected' : ''}>${h} h</option>`).join('')}
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label for="dl-embed">Embed ID</label>
+      <input id="dl-embed" name="dlEmbedId" value="${escapeHtml(settings?.embedId ?? '')}" required spellcheck="false" />
+    </div>
+    <div class="field">
+      <label for="dl-key">Private key</label>
+      <textarea id="dl-key" name="dlKey" class="key-input" rows="5" spellcheck="false" ${editing ? '' : 'required'}
+        placeholder="${editing ? 'Leave empty to keep the current key' : '-----BEGIN PRIVATE KEY-----'}"></textarea>
+    </div>
+    <div class="field">
+      <label for="dl-query">Display parameters</label>
+      <input id="dl-query" name="dlQuery" value="${escapeHtml(settings?.query ?? '')}" placeholder="_theme=dark&amp;_no_title=1" spellcheck="false" />
+    </div>
+  `;
+}
+
+function datalensPayload(form) {
+  return {
+    kind: form.dlKind.value,
+    embedId: form.dlEmbedId.value.trim(),
+    privateKey: form.dlKey.value.trim(),
+    query: form.dlQuery.value.trim(),
+    refreshHours: Number(form.dlRefresh.value),
+  };
+}
+
+function setSectionEnabled(section, enabled) {
+  section.hidden = !enabled;
+  section.querySelectorAll('input, select, textarea').forEach((el) => { el.disabled = !enabled; });
+}
+
 function openUrlModal(onDone) {
   const { modal, close } = openModal({
     title: 'Add URL',
@@ -482,16 +535,20 @@ function openUrlModal(onDone) {
             <option value="website">Website</option>
             <option value="video">Video</option>
             <option value="image">Image</option>
+            <option value="datalens">DataLens dashboard</option>
           </select>
         </div>
         <div class="field">
           <label for="url-name">Name</label>
           <input id="url-name" name="name" required autofocus />
         </div>
-        <div class="field">
-          <label for="url-value">URL</label>
-          <input id="url-value" name="url" type="url" required placeholder="https://" />
+        <div data-plain>
+          <div class="field">
+            <label for="url-value">URL</label>
+            <input id="url-value" name="url" type="url" required placeholder="https://" />
+          </div>
         </div>
+        <div data-datalens hidden>${datalensFieldsHtml(null, false)}</div>
         <div class="modal-actions">
           <button type="button" class="secondary" data-close>Cancel</button>
           <button type="submit">Add</button>
@@ -500,11 +557,23 @@ function openUrlModal(onDone) {
     `,
   });
 
-  modal.querySelector('#url-form').addEventListener('submit', async (e) => {
+  const form = modal.querySelector('#url-form');
+  const sync = () => {
+    const isDatalens = form.type.value === 'datalens';
+    setSectionEnabled(form.querySelector('[data-plain]'), !isDatalens);
+    setSectionEnabled(form.querySelector('[data-datalens]'), isDatalens);
+  };
+  form.type.addEventListener('change', sync);
+  sync();
+
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const data = Object.fromEntries(new FormData(e.target));
+    const name = form.name.value.trim();
+    const payload = form.type.value === 'datalens'
+      ? { name, datalens: datalensPayload(form) }
+      : { name, type: form.type.value, url: form.url.value.trim() };
     try {
-      await api.post('/content/url', data);
+      await api.post('/content/url', payload);
       close();
       onDone();
     } catch (err) {
@@ -513,8 +582,16 @@ function openUrlModal(onDone) {
   });
 }
 
+function refreshedText(settings) {
+  if (settings.lastError) return `Last refresh failed: ${settings.lastError}`;
+  if (!settings.refreshedAt) return 'Not refreshed yet';
+  return `Link refreshed ${new Date(settings.refreshedAt).toLocaleString()}`;
+}
+
 function openEditModal(item, onDone) {
   if (!item) return;
+  const settings = item.datalens;
+  const editableUrl = item.source === 'url' && !settings;
   const { modal, close } = openModal({
     title: 'Edit',
     content: `
@@ -524,18 +601,29 @@ function openEditModal(item, onDone) {
           <label for="edit-name">Name</label>
           <input id="edit-name" name="name" value="${escapeHtml(item.name)}" required autofocus />
         </div>
+        ${editableUrl ? `
+        <div class="field">
+          <label for="edit-url">URL</label>
+          <input id="edit-url" name="url" type="url" value="${escapeHtml(item.url)}" required spellcheck="false" />
+        </div>` : ''}
+        ${settings ? `
+        ${datalensFieldsHtml(settings, true)}
+        <p class="form-note${settings.lastError ? ' is-error' : ''}">${escapeHtml(refreshedText(settings))}</p>` : ''}
         <div class="modal-actions">
           <button type="button" class="secondary" data-close>Cancel</button>
-          <button type="submit">Save</button>
+          <button type="submit">${settings ? 'Save and refresh link' : 'Save'}</button>
         </div>
       </form>
     `,
   });
-  modal.querySelector('#edit-form').addEventListener('submit', async (e) => {
+  const form = modal.querySelector('#edit-form');
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const data = Object.fromEntries(new FormData(e.target));
+    const payload = { name: form.name.value.trim() };
+    if (editableUrl) payload.url = form.url.value.trim();
+    if (settings) payload.datalens = datalensPayload(form);
     try {
-      await api.patch(`/content/${item.id}`, data);
+      await api.patch(`/content/${item.id}`, payload);
       close();
       onDone();
     } catch (err) {

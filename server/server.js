@@ -18,6 +18,7 @@ const groupRoutes = require('./routes/groups');
 const deviceNamespace = require('./ws/deviceNamespace');
 const dashboardNamespace = require('./ws/dashboardNamespace');
 const scheduler = require('./services/scheduler');
+const datalens = require('./services/datalens');
 const heartbeat = require('./services/heartbeat');
 
 const app = express();
@@ -72,6 +73,7 @@ deviceNamespace.setup(io);
 dashboardNamespace.setup(io);
 scheduler.start(io);
 heartbeat.start(io);
+datalens.start(io);
 
 server.listen(config.port, () => {
   console.log(`Anyscreen server listening on http://localhost:${config.port}`);
