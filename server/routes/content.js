@@ -23,8 +23,23 @@ function serialize(row) {
     thumbnailUrl: row.thumbnail_path ? `/uploads/thumbnails/${row.thumbnail_path}` : null,
     processingStatus: row.processing_status,
     datalens: datalens.publicSettings(datalens.readSettings(row)),
+    reloadSeconds: row.type === 'website' ? row.reload_seconds ?? null : null,
     createdAt: row.created_at,
   };
+}
+
+const MIN_RELOAD_SECONDS = 10;
+const MAX_RELOAD_SECONDS = 7 * 24 * 3600;
+
+function parseReloadSeconds(value) {
+  if (value === undefined || value === null || value === '' || value === 0) return null;
+  const seconds = Number(value);
+  if (!Number.isInteger(seconds) || seconds < MIN_RELOAD_SECONDS || seconds > MAX_RELOAD_SECONDS) {
+    const error = new Error('Auto refresh must be between 10 seconds and 7 days');
+    error.statusCode = 400;
+    throw error;
+  }
+  return seconds;
 }
 
 function isWebUrl(value) {
@@ -64,12 +79,13 @@ router.post('/upload', requireAuth, requireAdmin, upload.array('files', 15), (re
 router.post('/url', requireAuth, requireAdmin, (req, res) => {
   const { name, type, url } = req.body || {};
   const id = uuidv4();
+  const reloadSeconds = parseReloadSeconds(req.body?.reloadSeconds);
   if (req.body?.datalens) {
     if (!name) return res.status(400).json({ error: 'name is required' });
     const fresh = datalens.withFreshLink(datalens.normalizeSettings(req.body.datalens));
-    db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds, datalens_json)
-                VALUES (?, ?, 'website', 'url', ?, NULL, ?)`)
-      .run(id, name, fresh.url, JSON.stringify(fresh.settings));
+    db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds, datalens_json, reload_seconds)
+                VALUES (?, ?, 'website', 'url', ?, NULL, ?, ?)`)
+      .run(id, name, fresh.url, JSON.stringify(fresh.settings), reloadSeconds);
     return res.status(201).json({ content: serialize(db.prepare('SELECT * FROM content WHERE id = ?').get(id)) });
   }
   if (!name || !type || !url) return res.status(400).json({ error: 'name, type and url are required' });
@@ -78,9 +94,9 @@ router.post('/url', requireAuth, requireAdmin, (req, res) => {
   }
   if (!isWebUrl(url)) return res.status(400).json({ error: 'Enter a link that starts with http:// or https://' });
 
-  db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds)
-              VALUES (?, ?, ?, 'url', ?, NULL)`)
-    .run(id, name, type, url);
+  db.prepare(`INSERT INTO content (id, name, type, source, location, duration_seconds, reload_seconds)
+              VALUES (?, ?, ?, 'url', ?, NULL, ?)`)
+    .run(id, name, type, url, type === 'website' ? reloadSeconds : null);
 
   res.status(201).json({ content: serialize(db.prepare('SELECT * FROM content WHERE id = ?').get(id)) });
 });
@@ -92,6 +108,9 @@ router.patch('/:id', requireAuth, requireAdmin, (req, res) => {
   const { name, durationSeconds, url } = req.body || {};
   if (name !== undefined && !String(name).trim()) return res.status(400).json({ error: 'name is required' });
   const current = datalens.readSettings(row);
+  const reloadSeconds = req.body?.reloadSeconds !== undefined && row.type === 'website'
+    ? parseReloadSeconds(req.body.reloadSeconds)
+    : row.reload_seconds;
   let location = row.location;
   let datalensJson = row.datalens_json;
   if (current && (req.body?.datalens || req.body?.refreshLink === true)) {
@@ -104,11 +123,12 @@ router.patch('/:id', requireAuth, requireAdmin, (req, res) => {
     location = url;
   }
 
-  db.prepare('UPDATE content SET name = ?, duration_seconds = ?, location = ?, datalens_json = ? WHERE id = ?').run(
+  db.prepare('UPDATE content SET name = ?, duration_seconds = ?, location = ?, datalens_json = ?, reload_seconds = ? WHERE id = ?').run(
     name !== undefined ? String(name).trim() : row.name,
     durationSeconds !== undefined ? durationSeconds : row.duration_seconds,
     location,
     datalensJson,
+    reloadSeconds,
     row.id
   );
 

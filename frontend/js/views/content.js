@@ -49,6 +49,7 @@ function rowHtml(c, isAdmin) {
 function metaHtml(item, media) {
   const parts = [item.datalens ? 'DataLens' : typeLabel(item.type)];
   if (item.datalens) parts.push(`link refreshes every ${item.datalens.refreshHours} h`);
+  if (item.reloadSeconds) parts.push(`auto refresh every ${formatReload(item.reloadSeconds)}`);
   if (media.width && media.height) parts.push(`${media.width} × ${media.height}`);
   if (media.duration) parts.push(formatClock(media.duration));
   else if (item.durationSeconds) parts.push(`${item.durationSeconds}s`);
@@ -472,6 +473,39 @@ function openUploadModal(onDone) {
 }
 
 const REFRESH_HOURS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+const RELOAD_UNITS = [{ value: 1, label: 'seconds' }, { value: 60, label: 'minutes' }, { value: 3600, label: 'hours' }];
+
+function splitReload(seconds) {
+  if (!seconds) return { amount: '', unit: 60 };
+  const unit = [...RELOAD_UNITS].reverse().find((u) => seconds % u.value === 0) ?? RELOAD_UNITS[0];
+  return { amount: seconds / unit.value, unit: unit.value };
+}
+
+function reloadFieldHtml(seconds) {
+  const { amount, unit } = splitReload(seconds);
+  return `
+    <div class="field">
+      <label for="reload-amount">Auto refresh</label>
+      <div class="field-row reload-row">
+        <input id="reload-amount" name="reloadAmount" type="number" min="1" step="1" inputmode="numeric" value="${amount}" placeholder="Off" />
+        <select name="reloadUnit" aria-label="Auto refresh unit">
+          ${RELOAD_UNITS.map((u) => `<option value="${u.value}" ${u.value === unit ? 'selected' : ''}>${u.label}</option>`).join('')}
+        </select>
+      </div>
+    </div>
+  `;
+}
+
+function readReload(form) {
+  const amount = Number(form.reloadAmount.value);
+  if (!form.reloadAmount.value.trim() || !amount) return null;
+  return Math.round(amount * Number(form.reloadUnit.value));
+}
+
+function formatReload(seconds) {
+  const { amount, unit } = splitReload(seconds);
+  return `${amount} ${{ 1: 's', 60: 'min', 3600: 'h' }[unit]}`;
+}
 
 function datalensFieldsHtml(settings, editing) {
   const kind = settings?.kind ?? 'dash';
@@ -549,6 +583,7 @@ function openUrlModal(onDone) {
           </div>
         </div>
         <div data-datalens hidden>${datalensFieldsHtml(null, false)}</div>
+        <div data-reload>${reloadFieldHtml(null)}</div>
         <div class="modal-actions">
           <button type="button" class="secondary" data-close>Cancel</button>
           <button type="submit">Add</button>
@@ -562,6 +597,7 @@ function openUrlModal(onDone) {
     const isDatalens = form.type.value === 'datalens';
     setSectionEnabled(form.querySelector('[data-plain]'), !isDatalens);
     setSectionEnabled(form.querySelector('[data-datalens]'), isDatalens);
+    setSectionEnabled(form.querySelector('[data-reload]'), isDatalens || form.type.value === 'website');
   };
   form.type.addEventListener('change', sync);
   sync();
@@ -572,6 +608,7 @@ function openUrlModal(onDone) {
     const payload = form.type.value === 'datalens'
       ? { name, datalens: datalensPayload(form) }
       : { name, type: form.type.value, url: form.url.value.trim() };
+    if (form.type.value === 'datalens' || form.type.value === 'website') payload.reloadSeconds = readReload(form);
     try {
       await api.post('/content/url', payload);
       close();
@@ -606,6 +643,7 @@ function openEditModal(item, onDone) {
           <label for="edit-url">URL</label>
           <input id="edit-url" name="url" type="url" value="${escapeHtml(item.url)}" required spellcheck="false" />
         </div>` : ''}
+        ${item.type === 'website' ? reloadFieldHtml(item.reloadSeconds) : ''}
         ${settings ? `
         ${datalensFieldsHtml(settings, true)}
         <p class="form-note${settings.lastError ? ' is-error' : ''}">${escapeHtml(refreshedText(settings))}</p>` : ''}
@@ -622,6 +660,7 @@ function openEditModal(item, onDone) {
     const payload = { name: form.name.value.trim() };
     if (editableUrl) payload.url = form.url.value.trim();
     if (settings) payload.datalens = datalensPayload(form);
+    if (item.type === 'website') payload.reloadSeconds = readReload(form);
     try {
       await api.patch(`/content/${item.id}`, payload);
       close();

@@ -179,8 +179,8 @@ migrateAddContentProcessingStatus();
 
 function migrateAddContentDatalens() {
   const columns = db.prepare('PRAGMA table_info(content)').all().map((c) => c.name);
-  if (columns.includes('datalens_json')) return;
-  db.exec('ALTER TABLE content ADD COLUMN datalens_json TEXT');
+  if (!columns.includes('datalens_json')) db.exec('ALTER TABLE content ADD COLUMN datalens_json TEXT');
+  if (!columns.includes('reload_seconds')) db.exec('ALTER TABLE content ADD COLUMN reload_seconds INTEGER');
 }
 migrateAddContentDatalens();
 

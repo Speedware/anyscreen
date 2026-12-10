@@ -53,6 +53,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private var currentIndex = 0
     private var lastItem: PlaylistItem? = null
     private var advanceRunnable: Runnable? = null
+    private var websiteReloadRunnable: Runnable? = null
+    private var shownWebsiteKey: String? = null
+    private var scheduledReloadSeconds = 0
     private var videoWatchdogRunnable: Runnable? = null
     private var appliedRotation: Int? = null
     private var lastVideoPositionMs: Long? = null
@@ -598,6 +601,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         clearAdvanceTimer()
         val items = playlist?.items
         if (items.isNullOrEmpty()) {
+            clearWebsiteReload()
             lastItem = null
             binding.idleText.text = if (schedulePlan?.useSchedule == true) "No scheduled automation is set up for this period" else "Waiting for content"
             reveal(binding.idleText)
@@ -611,12 +615,21 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 candidate.type == "website" && socketManager?.isAuthenticated == true
         }
         if (playableIndex == null) {
+            clearWebsiteReload()
             if (currentVisibleView == null) reveal(binding.idleText)
             scheduleAdvance(3000)
             return
         }
         currentIndex = (currentIndex + playableIndex) % items.size
         val item = items[currentIndex]
+        if (item.type == "website" && currentVisibleView === binding.webView && shownWebsiteKey == websiteKey(item)) {
+            lastItem = item
+            if ((item.reloadSeconds ?: 0) != scheduledReloadSeconds) scheduleWebsiteReload(item)
+            scheduleAdvance((item.durationSeconds ?: 30) * 1000L)
+            sendHeartbeat()
+            return
+        }
+        clearWebsiteReload()
         lastItem = item
         lastVideoPositionMs = null
         when (item.type) {
@@ -642,7 +655,10 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             if (v !== newView) v.visibility = View.INVISIBLE
         }
         if (previous === binding.videoView) exoPlayer?.pause()
-        if (previous === binding.webView) binding.webView.loadUrl("about:blank")
+        if (previous === binding.webView) {
+            shownWebsiteKey = null
+            binding.webView.loadUrl("about:blank")
+        }
         currentVisibleView = newView
     }
 
@@ -710,6 +726,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             }
         }
         binding.webView.loadUrl(item.url)
+        shownWebsiteKey = websiteKey(item)
+        scheduleWebsiteReload(item)
         scheduleAdvance((item.durationSeconds ?: 30) * 1000L)
         mainHandler.postDelayed({
             if (!revealed) {
@@ -717,6 +735,31 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 reveal(binding.webView)
             }
         }, 4000)
+    }
+
+    private fun websiteKey(item: PlaylistItem) = "${item.contentId}|${item.url}"
+
+    private fun scheduleWebsiteReload(item: PlaylistItem) {
+        clearWebsiteReload()
+        val seconds = item.reloadSeconds ?: 0
+        scheduledReloadSeconds = seconds
+        if (seconds <= 0) return
+        val key = websiteKey(item)
+        val runnable = object : Runnable {
+            override fun run() {
+                if (shownWebsiteKey != key) return
+                if (currentVisibleView === binding.webView && socketManager?.isAuthenticated == true) binding.webView.reload()
+                mainHandler.postDelayed(this, seconds * 1000L)
+            }
+        }
+        websiteReloadRunnable = runnable
+        mainHandler.postDelayed(runnable, seconds * 1000L)
+    }
+
+    private fun clearWebsiteReload() {
+        websiteReloadRunnable?.let { mainHandler.removeCallbacks(it) }
+        websiteReloadRunnable = null
+        scheduledReloadSeconds = 0
     }
 
     private fun scheduleAdvance(delayMs: Long) {
@@ -747,6 +790,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         super.onDestroy()
         clearAdvanceTimer()
         clearVideoWatchdog()
+        clearWebsiteReload()
         mainHandler.removeCallbacks(heartbeatRunnable)
         mainHandler.removeCallbacks(previewRunnable)
         mainHandler.removeCallbacks(scheduleEvalRunnable)

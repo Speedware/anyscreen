@@ -10,6 +10,7 @@ data class PlaylistItem(
     val url: String,
     val durationSeconds: Int?,
     val muted: Boolean,
+    val reloadSeconds: Int? = null,
 )
 
 data class Playlist(
@@ -38,6 +39,7 @@ internal fun parsePlayable(json: JSONObject?, baseUrl: String): Playlist? {
                 url = resolveUrl(item.getString("url"), baseUrl),
                 durationSeconds = if (item.isNull("durationSeconds")) null else item.getInt("durationSeconds"),
                 muted = item.optBoolean("muted", false),
+                reloadSeconds = if (item.isNull("reloadSeconds")) null else item.optInt("reloadSeconds").takeIf { it > 0 },
             )
         )
     }

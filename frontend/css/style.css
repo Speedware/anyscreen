@@ -182,6 +182,9 @@ label, .field-label { display: block; margin-bottom: 6px; color: var(--text-dim)
 }
 :where(textarea) { height: auto; min-height: 88px; padding: 10px 12px; resize: vertical; }
 .key-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.45; }
+.reload-row > input { flex: 1; min-width: 0; }
+.reload-row > select { flex: 0 0 140px; }
+@media (max-width: 560px) { .modal .field-row.reload-row { flex-direction: row; gap: 12px; } }
 .form-note { margin: -4px 0 16px; color: var(--text-faint); font-size: 12px; overflow-wrap: anywhere; }
 .form-note.is-error { color: var(--red); }
 :where(input, select, textarea):hover:not(:disabled) { border-color: var(--border-hover); }

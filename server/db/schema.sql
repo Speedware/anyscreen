@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS content (
   thumbnail_path TEXT,
   processing_status TEXT NOT NULL DEFAULT 'ready' CHECK (processing_status IN ('processing', 'ready')),
   datalens_json TEXT,
+  reload_seconds INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

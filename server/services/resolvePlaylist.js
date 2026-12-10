@@ -76,6 +76,7 @@ function getContentAsPlayable(contentId) {
       type: c.type,
       url: c.source === 'upload' ? `/uploads/content/${c.location}` : c.location,
       durationSeconds: c.duration_seconds ?? null,
+      reloadSeconds: c.type === 'website' ? c.reload_seconds ?? null : null,
     }],
   };
 }
@@ -92,7 +93,7 @@ function getPlaylistWithItems(playlistId) {
   if (!playlist) return null;
   const items = db.prepare(`
     SELECT pi.id AS item_id, pi.position, pi.duration_override,
-           c.id AS content_id, c.name, c.type, c.source, c.location, c.duration_seconds
+           c.id AS content_id, c.name, c.type, c.source, c.location, c.duration_seconds, c.reload_seconds
     FROM playlist_items pi
     JOIN content c ON c.id = pi.content_id
     WHERE pi.playlist_id = ?
@@ -108,6 +109,7 @@ function getPlaylistWithItems(playlistId) {
       type: i.type,
       url: i.source === 'upload' ? `/uploads/content/${i.location}` : i.location,
       durationSeconds: i.duration_override ?? i.duration_seconds ?? null,
+      reloadSeconds: i.type === 'website' ? i.reload_seconds ?? null : null,
     })),
   };
 }
