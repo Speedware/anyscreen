@@ -56,6 +56,8 @@ html, body {
   background: #000;
 }
 
+#stage .slot iframe { transform-origin: 0 0; }
+
 #stage.autoscale .slot video, #stage.autoscale .slot img {
   object-fit: cover;
 }

@@ -361,7 +361,19 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         mainHandler.post(statusRunnable)
         telemetryReporter = TelemetryReporter(this)
 
-        binding.webView.settings.javaScriptEnabled = true
+        binding.webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            userAgentString = userAgentString
+                .replaceFirst(Regex("\\([^)]*\\)"), "(X11; Linux x86_64)")
+                .replace(" Version/4.0", "")
+                .replace(" Mobile", "")
+        }
+        binding.webView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) applyWebsiteViewport()
+        }
 
         val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
@@ -719,13 +731,26 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private fun prepareWebsite(item: PlaylistItem) {
         var revealed = false
         binding.webView.webViewClient = object : android.webkit.WebViewClient() {
+            override fun onPageCommitVisible(view: android.webkit.WebView?, url: String?) {
+                applyWebsiteViewport()
+            }
+
+            override fun onReceivedError(
+                view: android.webkit.WebView?,
+                request: android.webkit.WebResourceRequest?,
+                error: android.webkit.WebResourceError?,
+            ) {
+                if (request?.isForMainFrame == true) shownWebsiteKey = null
+            }
+
             override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+                applyWebsiteViewport()
                 if (revealed) return
                 revealed = true
                 reveal(binding.webView)
             }
         }
-        binding.webView.loadUrl(item.url)
+        openWebsite(item.url)
         shownWebsiteKey = websiteKey(item)
         scheduleWebsiteReload(item)
         scheduleAdvance((item.durationSeconds ?: 30) * 1000L)
@@ -735,6 +760,36 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 reveal(binding.webView)
             }
         }, 4000)
+    }
+
+    private fun openWebsite(url: String) {
+        val current = binding.webView.url
+        when {
+            current == url -> binding.webView.reload()
+            current != null && current.substringBefore('#') == url.substringBefore('#') ->
+                binding.webView.evaluateJavascript("location.replace(${JSONObject.quote(url)});location.reload()", null)
+            else -> binding.webView.loadUrl(url)
+        }
+    }
+
+    private fun applyWebsiteViewport() {
+        val density = resources.displayMetrics.density
+        val width = binding.webView.width / density
+        val height = binding.webView.height / density
+        if (width <= 0f || height <= 0f) return
+        val portrait = height > width
+        val scale = minOf(
+            width / (if (portrait) WEBSITE_SHORT_SIDE else WEBSITE_LONG_SIDE),
+            height / (if (portrait) WEBSITE_LONG_SIDE else WEBSITE_SHORT_SIDE),
+        )
+        val pageWidth = Math.round(width / scale)
+        val content = "width=$pageWidth, initial-scale=$scale, minimum-scale=$scale, maximum-scale=$scale"
+        binding.webView.evaluateJavascript(
+            "(function(){var m=document.querySelectorAll('meta[name=viewport]');" +
+                "if(!m.length){m=[document.createElement('meta')];m[0].name='viewport';(document.head||document.documentElement).appendChild(m[0]);}" +
+                "for(var i=0;i<m.length;i++)m[i].content='$content';})()",
+            null,
+        )
     }
 
     private fun websiteKey(item: PlaylistItem) = "${item.contentId}|${item.url}"
@@ -806,6 +861,8 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
 
     companion object {
         private const val HEARTBEAT_INTERVAL_MS = 5000L
+        private const val WEBSITE_LONG_SIDE = 1920f
+        private const val WEBSITE_SHORT_SIDE = 1080f
         private const val PREVIEW_INTERVAL_MS = 15000L
         private const val PREVIEW_AFTER_CHANGE_MS = 1000L
         private const val PREVIEW_MAX_SIDE = 320

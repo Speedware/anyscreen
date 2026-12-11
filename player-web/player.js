@@ -6,6 +6,8 @@
   const PREVIEW_AFTER_CHANGE_MS = 500;
   const PREVIEW_MAX_SIDE = 320;
   const VIDEO_STALL_GRACE_MS = 15000;
+  const WEBSITE_LONG_SIDE = 1920;
+  const WEBSITE_SHORT_SIDE = 1080;
 
   const stage = document.getElementById('stage');
   const pairingOverlay = document.getElementById('pairing');
@@ -157,6 +159,28 @@
     reloadTimer = setInterval(() => reloadWebsite(item), item.reloadSeconds * 1000);
   }
 
+  function fitWebsite(iframe) {
+    const width = stage.offsetWidth;
+    const height = stage.offsetHeight;
+    if (!width || !height) return;
+    const portrait = height > width;
+    const scale = Math.min(
+      width / (portrait ? WEBSITE_SHORT_SIDE : WEBSITE_LONG_SIDE),
+      height / (portrait ? WEBSITE_LONG_SIDE : WEBSITE_SHORT_SIDE),
+    );
+    iframe.style.width = `${width / scale}px`;
+    iframe.style.height = `${height / scale}px`;
+    iframe.style.transform = `scale(${scale})`;
+  }
+
+  function createWebsiteFrame() {
+    const iframe = document.createElement('iframe');
+    fitWebsite(iframe);
+    return iframe;
+  }
+
+  new ResizeObserver(() => stage.querySelectorAll('iframe').forEach(fitWebsite)).observe(stage);
+
   function reloadWebsite(item) {
     if (!shownWebsite || shownWebsite.key !== websiteKey(item) || !navigator.onLine) return;
     const target = nextSlotEl();
@@ -164,7 +188,7 @@
     target.innerHTML = '';
     const build = String(++slotBuild);
     target.dataset.build = build;
-    const iframe = document.createElement('iframe');
+    const iframe = createWebsiteFrame();
     iframe.addEventListener('load', () => {
       if (target.dataset.build !== build || !shownWebsite || shownWebsite.key !== websiteKey(item)) return;
       activateSlot(target);
@@ -287,7 +311,7 @@
       img.src = item.url;
       advanceTimer = setTimeout(advance, (item.durationSeconds || 10) * 1000);
     } else if (item.type === 'website') {
-      const iframe = document.createElement('iframe');
+      const iframe = createWebsiteFrame();
       const build = target.dataset.build;
       let revealed = false;
       const reveal = () => {
