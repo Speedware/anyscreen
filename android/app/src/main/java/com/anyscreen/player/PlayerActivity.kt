@@ -55,6 +55,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
     private var advanceRunnable: Runnable? = null
     private var websiteReloadRunnable: Runnable? = null
     private var shownWebsiteKey: String? = null
+    private var pendingWebsiteKey: String? = null
+    private var websiteReady = false
+    private var websiteLoadedAt = 0L
     private var scheduledReloadSeconds = 0
     private var videoWatchdogRunnable: Runnable? = null
     private var appliedRotation: Int? = null
@@ -371,6 +374,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
                 .replace(" Version/4.0", "")
                 .replace(" Mobile", "")
         }
+        binding.webView.webViewClient = websiteClient
+        binding.webView.isVerticalScrollBarEnabled = false
+        binding.webView.isHorizontalScrollBarEnabled = false
         binding.webView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) applyWebsiteViewport()
         }
@@ -614,7 +620,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val items = playlist?.items
         if (items.isNullOrEmpty()) {
             clearWebsiteReload()
+            pendingWebsiteKey = null
             lastItem = null
+            schedulePreloadWebsite()
             binding.idleText.text = if (schedulePlan?.useSchedule == true) "No scheduled automation is set up for this period" else "Waiting for content"
             reveal(binding.idleText)
             sendHeartbeat()
@@ -624,10 +632,12 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val playableIndex = items.indices.firstOrNull { offset ->
             val candidate = items[(currentIndex + offset) % items.size]
             candidate.type in setOf("image", "video") && contentCache.cachedFileOrNull(candidate.url) != null ||
-                candidate.type == "website" && socketManager?.isAuthenticated == true
+                candidate.type == "website" &&
+                (socketManager?.isAuthenticated == true || websiteReady && shownWebsiteKey == websiteKey(candidate))
         }
         if (playableIndex == null) {
             clearWebsiteReload()
+            pendingWebsiteKey = null
             if (currentVisibleView == null) reveal(binding.idleText)
             scheduleAdvance(3000)
             return
@@ -642,6 +652,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             return
         }
         clearWebsiteReload()
+        pendingWebsiteKey = null
         lastItem = item
         lastVideoPositionMs = null
         when (item.type) {
@@ -650,6 +661,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             "website" -> prepareWebsite(item)
             else -> { advance(); return }
         }
+        if (item.type != "website") schedulePreloadWebsite()
         sendHeartbeat()
     }
 
@@ -667,10 +679,6 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
             if (v !== newView) v.visibility = View.INVISIBLE
         }
         if (previous === binding.videoView) exoPlayer?.pause()
-        if (previous === binding.webView) {
-            shownWebsiteKey = null
-            binding.webView.loadUrl("about:blank")
-        }
         currentVisibleView = newView
     }
 
@@ -728,38 +736,88 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         }
     }
 
-    private fun prepareWebsite(item: PlaylistItem) {
-        var revealed = false
-        binding.webView.webViewClient = object : android.webkit.WebViewClient() {
-            override fun onPageCommitVisible(view: android.webkit.WebView?, url: String?) {
-                applyWebsiteViewport()
-            }
-
-            override fun onReceivedError(
-                view: android.webkit.WebView?,
-                request: android.webkit.WebResourceRequest?,
-                error: android.webkit.WebResourceError?,
-            ) {
-                if (request?.isForMainFrame == true) shownWebsiteKey = null
-            }
-
-            override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
-                applyWebsiteViewport()
-                if (revealed) return
-                revealed = true
-                reveal(binding.webView)
-            }
+    private val websiteClient = object : android.webkit.WebViewClient() {
+        override fun onPageCommitVisible(view: android.webkit.WebView?, url: String?) {
+            applyWebsiteViewport()
         }
-        openWebsite(item.url)
-        shownWebsiteKey = websiteKey(item)
+
+        override fun onReceivedError(
+            view: android.webkit.WebView?,
+            request: android.webkit.WebResourceRequest?,
+            error: android.webkit.WebResourceError?,
+        ) {
+            if (request?.isForMainFrame == true) shownWebsiteKey = null
+        }
+
+        override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+            if (url == BLANK_PAGE) return
+            applyWebsiteViewport()
+            websiteReady = shownWebsiteKey != null
+            revealPendingWebsite()
+        }
+
+        @androidx.annotation.RequiresApi(26)
+        override fun onRenderProcessGone(
+            view: android.webkit.WebView?,
+            detail: android.webkit.RenderProcessGoneDetail?,
+        ): Boolean {
+            if (!isDestroyed && !isFinishing) recreate()
+            return true
+        }
+    }
+
+    private fun prepareWebsite(item: PlaylistItem) {
+        val key = websiteKey(item)
+        if (shownWebsiteKey != key) loadWebsite(item)
         scheduleWebsiteReload(item)
         scheduleAdvance((item.durationSeconds ?: 30) * 1000L)
-        mainHandler.postDelayed({
-            if (!revealed) {
-                revealed = true
-                reveal(binding.webView)
+        if (websiteReady) {
+            reveal(binding.webView)
+            return
+        }
+        pendingWebsiteKey = key
+        mainHandler.postDelayed({ if (pendingWebsiteKey == key) revealPendingWebsite() }, 4000)
+    }
+
+    private fun revealPendingWebsite() {
+        if (pendingWebsiteKey == null) return
+        pendingWebsiteKey = null
+        reveal(binding.webView)
+    }
+
+    private fun loadWebsite(item: PlaylistItem) {
+        shownWebsiteKey = websiteKey(item)
+        websiteReady = false
+        websiteLoadedAt = android.os.SystemClock.elapsedRealtime()
+        openWebsite(item.url)
+    }
+
+    private val preloadWebsiteRunnable = object : Runnable {
+        override fun run() {
+            val items = playlist?.items.orEmpty()
+            if (lastItem?.type == "website") return
+            if (currentVisibleView === binding.webView) {
+                mainHandler.postDelayed(this, PRELOAD_DELAY_MS)
+                return
             }
-        }, 4000)
+            val next = (1..items.size).map { items[(currentIndex + it) % items.size] }.firstOrNull { it.type == "website" }
+            if (next == null) {
+                if (shownWebsiteKey == null) return
+                shownWebsiteKey = null
+                websiteReady = false
+                binding.webView.loadUrl(BLANK_PAGE)
+                return
+            }
+            if (socketManager?.isAuthenticated != true) return
+            val age = android.os.SystemClock.elapsedRealtime() - websiteLoadedAt
+            val maxAge = next.reloadSeconds?.let { it * 1000L } ?: WEBSITE_MAX_AGE_MS
+            if (shownWebsiteKey != websiteKey(next) || age >= maxAge) loadWebsite(next)
+        }
+    }
+
+    private fun schedulePreloadWebsite() {
+        mainHandler.removeCallbacks(preloadWebsiteRunnable)
+        mainHandler.postDelayed(preloadWebsiteRunnable, PRELOAD_DELAY_MS)
     }
 
     private fun openWebsite(url: String) {
@@ -803,7 +861,10 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         val runnable = object : Runnable {
             override fun run() {
                 if (shownWebsiteKey != key) return
-                if (currentVisibleView === binding.webView && socketManager?.isAuthenticated == true) binding.webView.reload()
+                if (currentVisibleView === binding.webView && socketManager?.isAuthenticated == true) {
+                    websiteLoadedAt = android.os.SystemClock.elapsedRealtime()
+                    binding.webView.reload()
+                }
                 mainHandler.postDelayed(this, seconds * 1000L)
             }
         }
@@ -846,6 +907,7 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         clearAdvanceTimer()
         clearVideoWatchdog()
         clearWebsiteReload()
+        mainHandler.removeCallbacks(preloadWebsiteRunnable)
         mainHandler.removeCallbacks(heartbeatRunnable)
         mainHandler.removeCallbacks(previewRunnable)
         mainHandler.removeCallbacks(scheduleEvalRunnable)
@@ -863,6 +925,9 @@ class PlayerActivity : AppCompatActivity(), SocketManager.Listener {
         private const val HEARTBEAT_INTERVAL_MS = 5000L
         private const val WEBSITE_LONG_SIDE = 1920f
         private const val WEBSITE_SHORT_SIDE = 1080f
+        private const val WEBSITE_MAX_AGE_MS = 5 * 60 * 1000L
+        private const val PRELOAD_DELAY_MS = 1500L
+        private const val BLANK_PAGE = "about:blank"
         private const val PREVIEW_INTERVAL_MS = 15000L
         private const val PREVIEW_AFTER_CHANGE_MS = 1000L
         private const val PREVIEW_MAX_SIDE = 320

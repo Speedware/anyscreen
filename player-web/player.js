@@ -8,6 +8,10 @@
   const VIDEO_STALL_GRACE_MS = 15000;
   const WEBSITE_LONG_SIDE = 1920;
   const WEBSITE_SHORT_SIDE = 1080;
+  const WEBSITE_MAX_AGE_MS = 5 * 60 * 1000;
+  const WEBSITE_SETTLE_MS = 8000;
+  const WEBSITE_REFRESH_TIMEOUT_MS = 60000;
+  const MAX_LIVE_WEBSITES = 3;
 
   const stage = document.getElementById('stage');
   const pairingOverlay = document.getElementById('pairing');
@@ -40,7 +44,8 @@
   let activeSlot = null;
   let slotBuild = 0;
   let reloadTimer = null;
-  let shownWebsite = null;
+  let reloadTimerSeconds = 0;
+  const websites = new Map();
 
   function startSweep(boxes) {
     stopSweep();
@@ -149,14 +154,13 @@
   function clearWebsiteReload() {
     if (reloadTimer) clearInterval(reloadTimer);
     reloadTimer = null;
+    reloadTimerSeconds = 0;
   }
 
   function scheduleWebsiteReload(item) {
     clearWebsiteReload();
-    if (!shownWebsite) return;
-    shownWebsite.reloadSeconds = item.reloadSeconds || 0;
-    if (!item.reloadSeconds) return;
-    reloadTimer = setInterval(() => reloadWebsite(item), item.reloadSeconds * 1000);
+    reloadTimerSeconds = item.reloadSeconds || 0;
+    if (reloadTimerSeconds) reloadTimer = setInterval(() => refreshWebsite(item), reloadTimerSeconds * 1000);
   }
 
   function fitWebsite(iframe) {
@@ -181,33 +185,89 @@
 
   new ResizeObserver(() => stage.querySelectorAll('iframe').forEach(fitWebsite)).observe(stage);
 
-  function reloadWebsite(item) {
-    if (!shownWebsite || shownWebsite.key !== websiteKey(item) || !navigator.onLine) return;
-    const target = nextSlotEl();
-    stopVideosIn(target);
-    target.innerHTML = '';
-    const build = String(++slotBuild);
-    target.dataset.build = build;
+  function createWebsiteSlot(item, onLoad) {
+    const slot = document.createElement('div');
+    slot.className = 'slot';
     const iframe = createWebsiteFrame();
-    iframe.addEventListener('load', () => {
-      if (target.dataset.build !== build || !shownWebsite || shownWebsite.key !== websiteKey(item)) return;
-      activateSlot(target);
-    }, { once: true });
-    target.appendChild(iframe);
+    iframe.addEventListener('load', onLoad, { once: true });
     iframe.src = item.url;
+    slot.appendChild(iframe);
+    stage.appendChild(slot);
+    return slot;
+  }
+
+  function ensureWebsite(item) {
+    const key = websiteKey(item);
+    let site = websites.get(key);
+    if (!site) {
+      site = { loaded: false, loadedAt: Date.now(), onLoad: null, refreshing: null, refreshStartedAt: 0 };
+      site.slot = createWebsiteSlot(item, () => {
+        site.loaded = true;
+        if (site.onLoad) site.onLoad();
+      });
+      websites.set(key, site);
+    }
+    return site;
+  }
+
+  function refreshWebsite(item) {
+    const key = websiteKey(item);
+    const site = websites.get(key);
+    if (!site || !navigator.onLine) return;
+    if (site.refreshing) {
+      if (Date.now() - site.refreshStartedAt < WEBSITE_REFRESH_TIMEOUT_MS) return;
+      site.refreshing.remove();
+    }
+    site.refreshStartedAt = Date.now();
+    const fresh = createWebsiteSlot(item, () => setTimeout(() => {
+      if (websites.get(key) !== site || site.refreshing !== fresh) return;
+      const old = site.slot;
+      site.slot = fresh;
+      site.refreshing = null;
+      site.loaded = true;
+      site.loadedAt = Date.now();
+      if (activeSlot === old) activateSlot(fresh);
+      setTimeout(() => old.remove(), 450);
+    }, WEBSITE_SETTLE_MS));
+    site.refreshing = fresh;
+  }
+
+  function upcomingWebsites() {
+    const items = (playlist && playlist.items) || [];
+    const upcoming = new Map();
+    for (let i = 0; i < items.length && upcoming.size < MAX_LIVE_WEBSITES; i += 1) {
+      const item = items[(currentIndex + i) % items.length];
+      if (item.type === 'website') upcoming.set(websiteKey(item), item);
+    }
+    return upcoming;
+  }
+
+  function pruneWebsites() {
+    const keep = upcomingWebsites();
+    websites.forEach((site, key) => {
+      if (keep.has(key) || site.slot === activeSlot) return;
+      site.slot.remove();
+      if (site.refreshing) site.refreshing.remove();
+      websites.delete(key);
+    });
+  }
+
+  function preloadWebsites() {
+    pruneWebsites();
+    upcomingWebsites().forEach((item) => {
+      const site = ensureWebsite(item);
+      const maxAge = item.reloadSeconds ? item.reloadSeconds * 1000 : WEBSITE_MAX_AGE_MS;
+      const isCurrent = lastItem && lastItem.type === 'website' && websiteKey(lastItem) === websiteKey(item);
+      if (!isCurrent && site.loaded && Date.now() - site.loadedAt >= maxAge) refreshWebsite(item);
+    });
   }
 
   function showingWebsite(item) {
-    return item?.type === 'website' && shownWebsite?.key === websiteKey(item)
-      && !!activeSlotEl()?.querySelector('iframe');
-  }
-
-  function activeSlotEl() {
-    return activeSlot === 'a' ? slotA : activeSlot === 'b' ? slotB : null;
+    return !!activeSlot && item?.type === 'website' && websites.get(websiteKey(item))?.slot === activeSlot;
   }
 
   function nextSlotEl() {
-    return activeSlot === 'a' ? slotB : slotA;
+    return activeSlot === slotA ? slotB : slotA;
   }
 
   function stopVideosIn(el) {
@@ -219,11 +279,13 @@
   }
 
   function activateSlot(target) {
-    const previous = target === slotA ? slotB : slotA;
+    const previous = activeSlot;
     target.classList.add('active');
-    previous.classList.remove('active');
-    activeSlot = target === slotA ? 'a' : 'b';
+    if (previous && previous !== target) previous.classList.remove('active');
+    activeSlot = target;
     schedulePreviewCapture(target.querySelector('.idle') ? 0 : PREVIEW_AFTER_CHANGE_MS);
+    setTimeout(pruneWebsites, 450);
+    if (previous === target || (previous !== slotA && previous !== slotB)) return;
     const previousBuild = previous.dataset.build;
     setTimeout(() => {
       if (previous.dataset.build !== previousBuild) return;
@@ -238,19 +300,22 @@
     const upcoming = items && items.length ? items[currentIndex % items.length] : null;
     if (showingWebsite(upcoming)) {
       lastItem = upcoming;
-      if (shownWebsite.reloadSeconds !== (upcoming.reloadSeconds || 0)) scheduleWebsiteReload(upcoming);
+      if (reloadTimerSeconds !== (upcoming.reloadSeconds || 0)) scheduleWebsiteReload(upcoming);
       advanceTimer = setTimeout(advance, (upcoming.durationSeconds || 30) * 1000);
+      preloadWebsites();
       sendHeartbeat();
       return;
     }
     clearWebsiteReload();
-    shownWebsite = null;
+    const build = ++slotBuild;
     const target = nextSlotEl();
-    stopVideosIn(target);
-    target.innerHTML = '';
-    target.dataset.build = String(++slotBuild);
+    if (upcoming?.type !== 'website') {
+      stopVideosIn(target);
+      target.innerHTML = '';
+      target.dataset.build = String(build);
+    }
 
-    if (!playlist || !playlist.items || playlist.items.length === 0) {
+    if (!upcoming) {
       lastItem = null;
       const idle = document.createElement('div');
       idle.className = 'idle';
@@ -261,7 +326,7 @@
       return;
     }
 
-    const item = playlist.items[currentIndex % playlist.items.length];
+    const item = upcoming;
     lastItem = item;
     lastVideoTime = null;
 
@@ -311,23 +376,24 @@
       img.src = item.url;
       advanceTimer = setTimeout(advance, (item.durationSeconds || 10) * 1000);
     } else if (item.type === 'website') {
-      const iframe = createWebsiteFrame();
-      const build = target.dataset.build;
+      const site = ensureWebsite(item);
       let revealed = false;
       const reveal = () => {
-        if (revealed || target.dataset.build !== build) return;
+        if (revealed || slotBuild !== build) return;
         revealed = true;
-        activateSlot(target);
-        shownWebsite = { key: websiteKey(item), reloadSeconds: 0 };
+        activateSlot(site.slot);
         scheduleWebsiteReload(item);
       };
-      iframe.addEventListener('load', reveal, { once: true });
-      setTimeout(reveal, 3000);
-      target.appendChild(iframe);
-      iframe.src = item.url;
+      if (site.loaded) {
+        reveal();
+      } else {
+        site.onLoad = reveal;
+        setTimeout(reveal, 3000);
+      }
       advanceTimer = setTimeout(advance, (item.durationSeconds || 30) * 1000);
     }
 
+    preloadWebsites();
     sendHeartbeat();
   }
 
@@ -364,7 +430,7 @@
   }
 
   function computePlaying() {
-    const videoEl = activeSlotEl()?.querySelector('video');
+    const videoEl = activeSlot?.querySelector('video');
     if (!videoEl || videoEl.ended) return true;
     if (lastVideoTime === null) {
       lastVideoTime = videoEl.currentTime;
@@ -448,7 +514,7 @@
 
   function capturePreview() {
     if (!socket || !socket.connected) return;
-    const el = activeSlotEl()?.firstElementChild;
+    const el = activeSlot?.firstElementChild;
     if (!el) return;
 
     if (el.classList.contains('idle')) {
